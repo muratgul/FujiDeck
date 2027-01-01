@@ -4,14 +4,6 @@
 
 ---
 
-## Screenshots / Ekran Görüntüleri
-
-| Live View (Portrait) / Canlı İzleme (Dikey) | Photo Review (`RAW+JPG`) / Fotoğraf İnceleme | Live View (Landscape) / Canlı İzleme (Yatay) |
-| :---: | :---: | :---: |
-| ![Portrait Live View](docs/screenshots/01-portrait-live-view.png) | ![Photo Review](docs/screenshots/03-photo-review-portrait.png) | ![Landscape Live View](docs/screenshots/02-live-view-landscape.jpg) |
-
----
-
 <a id="english"></a>
 ## English
 
