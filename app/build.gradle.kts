@@ -62,6 +62,15 @@ android {
     buildFeatures {
         compose = true
     }
+
+    applicationVariants.all {
+        if (buildType.name == "release") {
+            outputs.all {
+                val outputImpl = this as com.android.build.gradle.internal.api.BaseVariantOutputImpl
+                outputImpl.outputFileName = "FujiDeck.apk"
+            }
+        }
+    }
 }
 
 dependencies {
