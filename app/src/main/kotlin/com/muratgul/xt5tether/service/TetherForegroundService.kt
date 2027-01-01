@@ -1,0 +1,495 @@
+package com.muratgul.xt5tether.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.muratgul.xt5tether.MainActivity
+import com.muratgul.xt5tether.data.CapturedPhoto
+import com.muratgul.xt5tether.data.MediaStorePhotoRepository
+import com.muratgul.xt5tether.discovery.DiscoveryLogger
+import com.muratgul.xt5tether.ptp.FujiDiscoveryResult
+import com.muratgul.xt5tether.ptp.FujiSession
+import com.muratgul.xt5tether.ptp.FujiTetherEngine
+import com.muratgul.xt5tether.ptp.PtpConstants
+import com.muratgul.xt5tether.ptp.PtpSession
+import com.muratgul.xt5tether.ptp.PtpTransport
+import com.muratgul.xt5tether.usb.AndroidUsbPtpTransport
+import com.muratgul.xt5tether.usb.SimCaptureMode
+import com.muratgul.xt5tether.usb.SimulatedFujiTransport
+import com.muratgul.xt5tether.usb.UsbDeviceFinder
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
+import java.io.IOException
+import java.time.Instant
+
+sealed interface TetherUiState {
+    data class Disconnected(
+        val attachedUsbSummary: List<String> = emptyList(),
+        val scanMessage: String? = null
+    ) : TetherUiState
+    data class Connecting(val deviceName: String) : TetherUiState
+    data class Connected(
+        val discovery: FujiDiscoveryResult,
+        val usbInterfaceSummary: String,
+        val fullLogText: String,
+        val logFile: File,
+        val isSimulated: Boolean,
+        val liveViewEnabled: Boolean = true,
+        val liveViewBitmap: Bitmap? = null,
+        val liveViewFps: Float = 0f,
+        val liveViewLatencyMs: Long = 0L,
+        val photos: List<CapturedPhoto> = emptyList(),
+        val latestShotEventId: Long = 0L,
+        val latestShot: CapturedPhoto? = null,
+        val statusNote: String = "Hazır"
+    ) : TetherUiState
+
+    data class Error(val message: String, val detail: String? = null) : TetherUiState
+}
+
+object TetherSessionStore {
+    private val _state = MutableStateFlow<TetherUiState>(TetherUiState.Disconnected())
+    val state: StateFlow<TetherUiState> = _state.asStateFlow()
+
+    internal var liveViewRequested = MutableStateFlow(true)
+    internal var simulatedTransportRef: SimulatedFujiTransport? = null
+    internal var photoRepoRef: MediaStorePhotoRepository? = null
+
+    internal fun update(newState: TetherUiState) {
+        _state.value = newState
+    }
+
+    suspend fun togglePhotoStar(baseName: String) {
+        val repo = photoRepoRef ?: return
+        repo.toggleStar(baseName)
+        val cur = _state.value
+        if (cur is TetherUiState.Connected) {
+            val updatedList = repo.photos.value
+            val updatedLatest = cur.latestShot?.let { latest ->
+                updatedList.firstOrNull { it.baseName == latest.baseName } ?: latest
+            }
+            _state.value = cur.copy(photos = updatedList, latestShot = updatedLatest)
+        }
+    }
+
+    suspend fun loadPreviewBitmap(photo: CapturedPhoto): Bitmap? {
+        return photo.previewBitmap ?: photoRepoRef?.loadPreviewBitmap(photo)
+    }
+
+    fun setLiveViewEnabled(enabled: Boolean) {
+        liveViewRequested.value = enabled
+        val cur = _state.value
+        if (cur is TetherUiState.Connected) {
+            _state.value = cur.copy(liveViewEnabled = enabled)
+        }
+    }
+
+    fun triggerSimulatedShot(mode: SimCaptureMode) {
+        simulatedTransportRef?.triggerSimulatedCapture(mode)
+    }
+}
+
+class TetherForegroundService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var activeJob: Job? = null
+    private var activeTransport: PtpTransport? = null
+    private var activeEngine: FujiTetherEngine? = null
+    private lateinit var photoRepo: MediaStorePhotoRepository
+
+    private val detachReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == UsbManager.ACTION_USB_DEVICE_DETACHED) {
+                val usbManager = getSystemService(USB_SERVICE) as UsbManager
+                if (UsbDeviceFinder.findFujifilmDevice(usbManager) == null &&
+                    TetherSessionStore.simulatedTransportRef == null
+                ) {
+                    stopSessionAndService(
+                        usbManager = usbManager,
+                        scanMessage = "Kamera bağlantısı kesildi. Makine kapatılmış veya USB kablosu çıkarılmış olabilir."
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        photoRepo = MediaStorePhotoRepository(applicationContext)
+        TetherSessionStore.photoRepoRef = photoRepo
+        createNotificationChannel()
+        val filter = IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(detachReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(detachReceiver, filter)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                val usbManager = getSystemService(USB_SERVICE) as UsbManager
+                stopSessionAndService(usbManager = usbManager, scanMessage = null)
+                return START_NOT_STICKY
+            }
+            ACTION_CONNECT_AND_DISCOVER -> {
+                startForegroundWithStatus("X-T5 USB bağlantısı kuruluyor...", isSimulated = false)
+                val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_USB_DEVICE, UsbDevice::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(EXTRA_USB_DEVICE)
+                }
+                startRealSession(device)
+            }
+            ACTION_CONNECT_SIMULATED -> {
+                startForegroundWithStatus("Sahte X-T5 (Emülatör) bağlanıyor...", isSimulated = true)
+                startSimulatedSession()
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun startRealSession(explicitDevice: UsbDevice?) {
+        val previousJob = activeJob
+        activeJob = scope.launch {
+            previousJob?.cancelAndJoin()
+            closeActiveConnection()
+            val usbManager = getSystemService(USB_SERVICE) as UsbManager
+            val device = explicitDevice ?: UsbDeviceFinder.findFujifilmDevice(usbManager)
+            if (device == null) {
+                TetherSessionStore.update(
+                    TetherUiState.Disconnected(UsbDeviceFinder.describeAttachedDevices(usbManager))
+                )
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return@launch
+            }
+
+            if (!usbManager.hasPermission(device)) {
+                TetherSessionStore.update(
+                    TetherUiState.Error("USB erişim izni verilmedi. Lütfen tekrar bağlanıp USB iznini onaylayın.")
+                )
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return@launch
+            }
+
+            val label = device.productName ?: device.deviceName
+            TetherSessionStore.update(TetherUiState.Connecting(label))
+
+            try {
+                val transport = AndroidUsbPtpTransport.open(usbManager, device)
+                runTetherSession(
+                    transport = transport,
+                    vendorId = device.vendorId,
+                    productId = device.productId,
+                    deviceName = label,
+                    ifaceSummary = transport.interfaceSummary,
+                    isSimulated = false
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                closeActiveConnection()
+                if (UsbDeviceFinder.findFujifilmDevice(usbManager) == null) {
+                    TetherSessionStore.update(
+                        TetherUiState.Disconnected(
+                            attachedUsbSummary = UsbDeviceFinder.describeAttachedDevices(usbManager),
+                            scanMessage = "Kamera bağlantısı kesildi. Makine kapatılmış veya USB kablosu çıkarılmış olabilir."
+                        )
+                    )
+                } else {
+                    TetherSessionStore.update(
+                        TetherUiState.Error(
+                            message = formatUserFriendlyError(e),
+                            detail = e.stackTraceToString()
+                        )
+                    )
+                }
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+    }
+
+    private fun startSimulatedSession() {
+        val previousJob = activeJob
+        activeJob = scope.launch {
+            previousJob?.cancelAndJoin()
+            closeActiveConnection()
+            TetherSessionStore.update(TetherUiState.Connecting("X-T5 (Sahte Emülatör)"))
+            try {
+                val transport = SimulatedFujiTransport()
+                TetherSessionStore.simulatedTransportRef = transport
+                runTetherSession(
+                    transport = transport,
+                    vendorId = PtpConstants.FUJI_VENDOR_ID,
+                    productId = PtpConstants.FUJI_XT5_PRODUCT_ID,
+                    deviceName = "simulated://emulator-xt5",
+                    ifaceSummary = "SimulatedFujiTransport (Emülatör Demo)",
+                    isSimulated = true
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                closeActiveConnection()
+                TetherSessionStore.update(
+                    TetherUiState.Error(
+                        message = formatUserFriendlyError(e),
+                        detail = e.stackTraceToString()
+                    )
+                )
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+    }
+
+    private suspend fun kotlinx.coroutines.CoroutineScope.runTetherSession(
+        transport: PtpTransport,
+        vendorId: Int,
+        productId: Int,
+        deviceName: String,
+        ifaceSummary: String,
+        isSimulated: Boolean
+    ) {
+        activeTransport = transport
+        val ptpSession = PtpSession(transport)
+        val fuji = FujiSession(ptpSession)
+
+        val discovery = fuji.discover(
+            usbVendorId = vendorId,
+            usbProductId = productId,
+            usbDeviceName = deviceName,
+            timestampIso = Instant.now().toString()
+        )
+
+        val fullLog = buildString {
+            appendLine(discovery.formatReport())
+            appendLine("--- Android USB Arayüzü ---")
+            appendLine(ifaceSummary)
+        }
+        val logFile = DiscoveryLogger.saveLog(applicationContext, fullLog)
+
+        startForegroundWithStatus("Bağlı: ${discovery.deviceInfo.model}", isSimulated = isSimulated)
+        TetherSessionStore.liveViewRequested.value = true
+        TetherSessionStore.update(
+            TetherUiState.Connected(
+                discovery = discovery,
+                usbInterfaceSummary = ifaceSummary,
+                fullLogText = fullLog,
+                logFile = logFile,
+                isSimulated = isSimulated,
+                photos = photoRepo.photos.value
+            )
+        )
+
+        var frameCount = 0
+        var fpsWindowStart = System.currentTimeMillis()
+        var currentFps = 0f
+        var shotCounter = 0L
+
+        val engine = FujiTetherEngine(
+            ptp = ptpSession,
+            onSavePhoto = { _, info, bytes ->
+                val saved = photoRepo.saveAndVerify(info, bytes)
+                if (saved != null) {
+                    shotCounter++
+                    val cur = TetherSessionStore.state.value
+                    if (cur is TetherUiState.Connected) {
+                        TetherSessionStore.update(
+                            cur.copy(
+                                photos = photoRepo.photos.value,
+                                latestShot = saved,
+                                latestShotEventId = shotCounter,
+                                statusNote = "Kaydedildi: ${info.filename}"
+                            )
+                        )
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+            onLiveViewFrame = { jpegBytes, latencyMs ->
+                val bmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+                if (bmp != null) {
+                    frameCount++
+                    val now = System.currentTimeMillis()
+                    val elapsed = now - fpsWindowStart
+                    if (elapsed >= 1000L) {
+                        currentFps = frameCount * 1000f / elapsed.toFloat()
+                        frameCount = 0
+                        fpsWindowStart = now
+                    }
+                    val cur = TetherSessionStore.state.value
+                    if (cur is TetherUiState.Connected) {
+                        TetherSessionStore.update(
+                            cur.copy(
+                                liveViewBitmap = bmp,
+                                liveViewFps = currentFps,
+                                liveViewLatencyMs = latencyMs
+                            )
+                        )
+                    }
+                }
+            },
+            onStatusLog = { msg ->
+                val cur = TetherSessionStore.state.value
+                if (cur is TetherUiState.Connected) {
+                    TetherSessionStore.update(cur.copy(statusNote = msg))
+                }
+            }
+        )
+        activeEngine = engine
+
+        try {
+            while (isActive) {
+                engine.step(liveViewEnabled = TetherSessionStore.liveViewRequested.value)
+            }
+        } finally {
+            runCatching { engine.stopLiveView() }
+            runCatching { fuji.close() }
+        }
+    }
+
+    private fun stopSessionAndService(usbManager: UsbManager, scanMessage: String?) {
+        activeJob?.cancel()
+        activeJob = null
+        closeActiveConnection()
+        TetherSessionStore.update(
+            TetherUiState.Disconnected(
+                attachedUsbSummary = UsbDeviceFinder.describeAttachedDevices(usbManager),
+                scanMessage = scanMessage
+            )
+        )
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun formatUserFriendlyError(e: Throwable): String {
+        if (e is com.muratgul.xt5tether.ptp.PtpException) {
+            return when (e.responseCode) {
+                PtpConstants.RESP_DEVICE_BUSY ->
+                    "Kamera şu anda meşgul (çekim veya kart yazma sürüyor olabilir). Birkaç saniye bekleyip tekrar deneyin."
+                PtpConstants.RESP_SESSION_ALREADY_OPEN ->
+                    "Kamerada açık kalmış bir oturum var. Makineyi kapatıp açarak tekrar bağlanın."
+                PtpConstants.RESP_ACCESS_DENIED,
+                PtpConstants.RESP_FUJI_INVALID_STATE,
+                PtpConstants.RESP_FUJI_WRITE_REFUSED ->
+                    "Kamera şu an tethering isteğini kabul etmiyor. Makinenin 'USB TETHER SHOOTING AUTO' modunda olduğundan emin olun."
+                else ->
+                    "Kamera ile iletişim kurulamadı (${PtpConstants.responseName(e.responseCode)}). Makineyi ve kabloyu kontrol edip tekrar deneyin."
+            }
+        }
+        val msg = e.message.orEmpty()
+        if (e is IOException || e is IllegalStateException) {
+            return when {
+                msg.contains("claimInterface", ignoreCase = true) ->
+                    "USB bağlantısı başka bir uygulama tarafından kullanılıyor olabilir (Galeri, Dosya Yöneticisi veya Fujifilm XApp uygulamalarını kapatıp tekrar deneyin)."
+                msg.contains("openDevice", ignoreCase = true) ->
+                    "Kameraya USB erişimi açılamadı. USB iznini onaylayıp kabloyu kontrol edin."
+                msg.contains("bulkTransfer", ignoreCase = true) || msg.contains("USB bulk", ignoreCase = true) ->
+                    "Kamera ile USB bağlantısı kesildi. Makinenin açık olduğunu, 'USB TETHER SHOOTING AUTO' modunda bulunduğunu ve kablonun sağlam takılı olduğunu kontrol edin."
+                else ->
+                    "USB iletişim hatası oluştu. Kabloyu kontrol edip tekrar bağlanın."
+            }
+        }
+        return "Kamera bağlantısı sırasında beklenmeyen bir sorun oluştu. Kabloyu çıkarıp tekrar bağlayın."
+    }
+
+    private fun closeActiveConnection() {
+        activeEngine = null
+        TetherSessionStore.simulatedTransportRef = null
+        runCatching { activeTransport?.close() }
+        activeTransport = null
+    }
+
+    private fun startForegroundWithStatus(text: String, isSimulated: Boolean) {
+        val notification = buildNotification(text)
+        val fgsType = if (isSimulated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        }
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            notification,
+            fgsType
+        )
+    }
+
+    private fun buildNotification(contentText: String): Notification {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentTitle("FujiDeck")
+            .setContentText(contentText)
+            .setContentIntent(openAppIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        val manager = getSystemService(NotificationManager::class.java)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "X-T5 USB Tether Bağlantısı",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        manager.createNotificationChannel(channel)
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(detachReceiver) }
+        closeActiveConnection()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        const val ACTION_CONNECT_AND_DISCOVER = "com.muratgul.xt5tether.CONNECT_AND_DISCOVER"
+        const val ACTION_CONNECT_SIMULATED = "com.muratgul.xt5tether.CONNECT_SIMULATED"
+        const val ACTION_STOP = "com.muratgul.xt5tether.STOP"
+        const val EXTRA_USB_DEVICE = "extra_usb_device"
+        private const val CHANNEL_ID = "xt5_tether_channel"
+        private const val NOTIFICATION_ID = 1001
+    }
+}

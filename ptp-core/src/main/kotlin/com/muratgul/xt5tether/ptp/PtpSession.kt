@@ -1,0 +1,245 @@
+package com.muratgul.xt5tether.ptp
+
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.ByteArrayOutputStream
+
+class PtpException(
+    val responseCode: Int,
+    val opCode: Int,
+    message: String = "PTP error ${PtpConstants.hex16(responseCode)} (${PtpConstants.responseName(responseCode)}) for ${PtpConstants.operationName(opCode)} (${PtpConstants.hex16(opCode)})"
+) : Exception(message)
+
+data class PtpResponse(
+    val code: Int,
+    val transactionId: Long,
+    val params: List<Long>,
+    val data: ByteArray?
+) {
+    val isOk: Boolean get() = code == PtpConstants.RESP_OK
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PtpResponse) return false
+        return code == other.code &&
+            transactionId == other.transactionId &&
+            params == other.params &&
+            (data?.contentEquals(other.data) ?: (other.data == null))
+    }
+
+    override fun hashCode(): Int {
+        var result = code
+        result = 31 * result + transactionId.hashCode()
+        result = 31 * result + params.hashCode()
+        result = 31 * result + (data?.contentHashCode() ?: 0)
+        return result
+    }
+}
+
+/**
+ * Single-queue PTP session over a [PtpTransport].
+ * All PTP transactions are serialized by [mutex] so commands never interleave.
+ */
+class PtpSession(
+    private val transport: PtpTransport,
+    private val sessionId: Long = 1L
+) {
+    private val mutex = Mutex()
+    private var nextTransactionId: Long = 1L
+    private var rxRemainder: ByteArray = ByteArray(0)
+
+    private fun allocateTxId(): Long {
+        val id = nextTransactionId
+        nextTransactionId = if (id >= 0xFFFFFFFEL) 1L else id + 1L
+        return id
+    }
+
+    suspend fun openSession(): PtpResponse {
+        val resp = transactRaw(PtpConstants.OP_OPEN_SESSION, listOf(sessionId))
+        if (resp.isOk) return resp
+        if (resp.code == PtpConstants.RESP_SESSION_ALREADY_OPEN) {
+            // A previous run or interrupted transfer may have left a stale session open on the camera.
+            runCatching { transactRaw(PtpConstants.OP_CLOSE_SESSION) }
+            val retry = transactRaw(PtpConstants.OP_OPEN_SESSION, listOf(sessionId))
+            if (retry.isOk || retry.code == PtpConstants.RESP_SESSION_ALREADY_OPEN) {
+                return retry
+            }
+            throw PtpException(retry.code, PtpConstants.OP_OPEN_SESSION)
+        }
+        throw PtpException(resp.code, PtpConstants.OP_OPEN_SESSION)
+    }
+
+    suspend fun closeSession() {
+        runCatching { transact(PtpConstants.OP_CLOSE_SESSION) }
+    }
+
+    suspend fun getDeviceInfo(): DeviceInfo {
+        val resp = transact(PtpConstants.OP_GET_DEVICE_INFO)
+        val data = resp.data ?: throw PtpException(PtpConstants.RESP_GENERAL_ERROR, PtpConstants.OP_GET_DEVICE_INFO, "Missing DeviceInfo payload")
+        return DeviceInfo.parse(data)
+    }
+
+    suspend fun getStorageIds(): List<Long> {
+        val resp = transact(PtpConstants.OP_GET_STORAGE_IDS)
+        val data = resp.data ?: return emptyList()
+        return PtpByteReader(data).readUint32Array()
+    }
+
+    suspend fun getDevicePropValueRaw(propCode: Int): ByteArray {
+        val resp = transact(PtpConstants.OP_GET_DEVICE_PROP_VALUE, listOf(propCode.toLong() and 0xFFFFL))
+        return resp.data ?: ByteArray(0)
+    }
+
+    suspend fun setDevicePropValueUint16(propCode: Int, value: Int) {
+        val payload = byteArrayOf((value and 0xFF).toByte(), ((value ushr 8) and 0xFF).toByte())
+        transact(PtpConstants.OP_SET_DEVICE_PROP_VALUE, listOf(propCode.toLong() and 0xFFFFL), outgoingData = payload)
+    }
+
+    suspend fun getObjectHandles(
+        storageId: Long,
+        objectFormat: Long = 0L,
+        parentHandle: Long = 0L
+    ): List<Long> {
+        val resp = transactWithBusyRetry(PtpConstants.OP_GET_OBJECT_HANDLES, listOf(storageId, objectFormat, parentHandle))
+        val data = resp.data ?: return emptyList()
+        return PtpByteReader(data).readUint32Array()
+    }
+
+    suspend fun getObjectInfo(objectHandle: Long): ObjectInfo {
+        val resp = transactWithBusyRetry(PtpConstants.OP_GET_OBJECT_INFO, listOf(objectHandle))
+        val data = resp.data ?: throw PtpException(
+            PtpConstants.RESP_GENERAL_ERROR,
+            PtpConstants.OP_GET_OBJECT_INFO,
+            "Missing ObjectInfo payload for handle=${PtpConstants.hex32(objectHandle)}"
+        )
+        return ObjectInfo.parse(data)
+    }
+
+    suspend fun getObject(objectHandle: Long, timeoutMs: Int = 15000): ByteArray {
+        val resp = transactWithBusyRetry(PtpConstants.OP_GET_OBJECT, listOf(objectHandle), timeoutMs = timeoutMs)
+        return resp.data ?: ByteArray(0)
+    }
+
+    suspend fun deleteObject(objectHandle: Long) {
+        transactWithBusyRetry(PtpConstants.OP_DELETE_OBJECT, listOf(objectHandle))
+    }
+
+    suspend fun initiateOpenCapture(storageId: Long = 0L, objectFormat: Long = 0L): Long {
+        val resp = transactWithBusyRetry(PtpConstants.OP_INITIATE_OPEN_CAPTURE, listOf(storageId, objectFormat))
+        return resp.transactionId
+    }
+
+    suspend fun terminateOpenCapture(captureTxId: Long) {
+        transactWithBusyRetry(PtpConstants.OP_TERMINATE_OPEN_CAPTURE, listOf(captureTxId))
+    }
+
+    suspend fun transactWithBusyRetry(
+        opCode: Int,
+        params: List<Long> = emptyList(),
+        outgoingData: ByteArray? = null,
+        timeoutMs: Int = 5000,
+        maxRetries: Int = 5
+    ): PtpResponse {
+        var attempt = 0
+        while (true) {
+            val resp = transactRaw(opCode, params, outgoingData, timeoutMs)
+            if (resp.isOk) return resp
+            if (resp.code == PtpConstants.RESP_DEVICE_BUSY && attempt < maxRetries) {
+                attempt++
+                delay(80L * attempt)
+                continue
+            }
+            throw PtpException(resp.code, opCode)
+        }
+    }
+
+    suspend fun transact(
+        opCode: Int,
+        params: List<Long> = emptyList(),
+        outgoingData: ByteArray? = null,
+        timeoutMs: Int = 5000
+    ): PtpResponse {
+        val resp = transactRaw(opCode, params, outgoingData, timeoutMs)
+        if (!resp.isOk) {
+            throw PtpException(resp.code, opCode)
+        }
+        return resp
+    }
+
+    suspend fun transactRaw(
+        opCode: Int,
+        params: List<Long> = emptyList(),
+        outgoingData: ByteArray? = null,
+        timeoutMs: Int = 5000
+    ): PtpResponse = mutex.withLock {
+        val txId = allocateTxId()
+        val cmdBytes = PtpPacket.encodeCommand(opCode, txId, params)
+        transport.writeBulk(cmdBytes, timeoutMs)
+
+        if (outgoingData != null) {
+            val dataBytes = PtpPacket.encodeData(opCode, txId, outgoingData)
+            transport.writeBulk(dataBytes, timeoutMs)
+        }
+
+        var receivedData: ByteArray? = null
+        var response: PtpResponse? = null
+        while (response == null) {
+            val containerBytes = readNextContainer(timeoutMs)
+            val container = PtpPacket.decode(containerBytes)
+            when (container.type) {
+                PtpConstants.CONTAINER_DATA -> {
+                    receivedData = container.payload
+                }
+                PtpConstants.CONTAINER_RESPONSE -> {
+                    response = PtpResponse(
+                        code = container.code,
+                        transactionId = container.transactionId,
+                        params = PtpPacket.decodeUint32Params(container.payload),
+                        data = receivedData
+                    )
+                }
+                else -> {
+                    throw PtpException(
+                        PtpConstants.RESP_GENERAL_ERROR,
+                        opCode,
+                        "Unexpected PTP container type=${container.type} for tx=$txId"
+                    )
+                }
+            }
+        }
+        response
+    }
+
+    private suspend fun readNextContainer(timeoutMs: Int): ByteArray {
+        val buffer = ByteArrayOutputStream()
+        if (rxRemainder.isNotEmpty()) {
+            buffer.write(rxRemainder)
+            rxRemainder = ByteArray(0)
+        }
+
+        while (buffer.size() < 4) {
+            val chunk = transport.readBulk(65536, timeoutMs)
+            if (chunk.isEmpty()) throw IllegalStateException("USB bulk read returned 0 bytes before PTP header")
+            buffer.write(chunk)
+        }
+
+        val totalLen = PtpPacket.decodeHeaderLength(buffer.toByteArray())
+        require(totalLen >= PtpConstants.HEADER_SIZE) {
+            "Invalid PTP container length: $totalLen"
+        }
+
+        while (buffer.size() < totalLen) {
+            val chunk = transport.readBulk(65536, timeoutMs)
+            if (chunk.isEmpty()) throw IllegalStateException("USB bulk read returned 0 bytes mid-container ($totalLen)")
+            buffer.write(chunk)
+        }
+
+        val all = buffer.toByteArray()
+        if (all.size > totalLen) {
+            rxRemainder = all.copyOfRange(totalLen, all.size)
+            return all.copyOfRange(0, totalLen)
+        }
+        return all
+    }
+}

@@ -1,0 +1,274 @@
+package com.muratgul.xt5tether.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.ExifInterface
+import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
+import com.muratgul.xt5tether.ptp.ObjectInfo
+import com.muratgul.xt5tether.ptp.RafEmbeddedJpegExtractor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.roundToInt
+
+data class ExifSummary(
+    val iso: String? = null,
+    val shutter: String? = null,
+    val aperture: String? = null,
+    val focalLength: String? = null,
+    val filmSimulation: String? = null
+) {
+    fun formatCompact(): String = listOfNotNull(
+        focalLength,
+        aperture,
+        shutter,
+        iso?.let { "ISO $it" },
+        filmSimulation
+    ).joinToString(" • ")
+}
+
+data class CapturedPhoto(
+    val baseName: String,
+    val jpegUri: Uri? = null,
+    val rafUri: Uri? = null,
+    val previewBitmap: Bitmap? = null,
+    val thumbBitmap: Bitmap? = null,
+    val exif: ExifSummary = ExifSummary(),
+    val isStarred: Boolean = false,
+    val timestampMs: Long = System.currentTimeMillis()
+) {
+    val isRawPlusJpeg: Boolean get() = jpegUri != null && rafUri != null
+    val isRafOnly: Boolean get() = jpegUri == null && rafUri != null
+    val primaryUri: Uri? get() = jpegUri ?: rafUri
+}
+
+/**
+ * Saves downloaded JPEG and RAF files into MediaStore (Pictures/XT5 Tether)
+ * using IS_PENDING=1 + fd.sync() so partial transfers never appear in the gallery.
+ */
+class MediaStorePhotoRepository(private val context: Context) {
+
+    private val listMutex = Mutex()
+    private val _photos = MutableStateFlow<List<CapturedPhoto>>(emptyList())
+    val photos: StateFlow<List<CapturedPhoto>> = _photos.asStateFlow()
+
+    suspend fun toggleStar(baseName: String) {
+        listMutex.withLock {
+            _photos.value = _photos.value.map { photo ->
+                if (photo.baseName == baseName) photo.copy(isStarred = !photo.isStarred) else photo
+            }
+        }
+    }
+
+    suspend fun saveAndVerify(info: ObjectInfo, bytes: ByteArray): CapturedPhoto? = withContext(Dispatchers.IO) {
+        if (bytes.isEmpty()) return@withContext null
+
+        val isRaf = info.isRaf
+        val mime = if (isRaf) "image/x-fuji-raf" else "image/jpeg"
+        val resolver = context.contentResolver
+
+        val uri = insertMediaStoreEntry(resolver, info.filename, mime, isRaf) ?: return@withContext null
+
+        try {
+            resolver.openFileDescriptor(uri, "w")?.use { pfd ->
+                java.io.FileOutputStream(pfd.fileDescriptor).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    pfd.fileDescriptor.sync()
+                }
+            } ?: throw IllegalStateException("Cannot open MediaStore descriptor for $uri")
+
+            // Verify written size via read-back descriptor stat
+            val writtenSize = resolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+            if (writtenSize != bytes.size.toLong()) {
+                throw IllegalStateException("Written size mismatch: expected=${bytes.size}, actual=$writtenSize")
+            }
+
+            val publish = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(uri, publish, null, null)
+
+            val previewBytes = if (isRaf) RafEmbeddedJpegExtractor.extract(bytes) else bytes
+            val bitmap = previewBytes?.let { decodeSampledBitmap(it, maxDim = 2048) }
+            val thumb = previewBytes?.let { decodeSampledBitmap(it, maxDim = 320) }
+            val exif = previewBytes?.let { parseExifSummary(it) } ?: ExifSummary()
+
+            val base = info.baseNameWithoutExt
+            listMutex.withLock {
+                val current = _photos.value.toMutableList()
+                val existingIdx = current.indexOfFirst { it.baseName.equals(base, ignoreCase = true) }
+                val updated = if (existingIdx >= 0) {
+                    val prev = current[existingIdx]
+                    val merged = prev.copy(
+                        jpegUri = if (!isRaf) uri else prev.jpegUri,
+                        rafUri = if (isRaf) uri else prev.rafUri,
+                        previewBitmap = if (!isRaf && bitmap != null) bitmap else (prev.previewBitmap ?: bitmap),
+                        thumbBitmap = if (!isRaf && thumb != null) thumb else (prev.thumbBitmap ?: thumb),
+                        exif = if (!isRaf && exif.formatCompact().isNotEmpty()) exif else prev.exif,
+                        timestampMs = System.currentTimeMillis()
+                    )
+                    current[existingIdx] = merged
+                    merged
+                } else {
+                    val created = CapturedPhoto(
+                        baseName = base,
+                        jpegUri = if (!isRaf) uri else null,
+                        rafUri = if (isRaf) uri else null,
+                        previewBitmap = bitmap,
+                        thumbBitmap = thumb,
+                        exif = exif
+                    )
+                    current.add(0, created)
+                    created
+                }
+                // Keep full 2048px previews only for the latest N photos to avoid OOM on long shoots
+                for (i in MAX_IN_MEMORY_PREVIEWS until current.size) {
+                    if (current[i].previewBitmap != null) {
+                        current[i] = current[i].copy(previewBitmap = null)
+                    }
+                }
+                _photos.value = current
+                updated
+            }
+        } catch (e: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            null
+        }
+    }
+
+    private fun insertMediaStoreEntry(
+        resolver: android.content.ContentResolver,
+        filename: String,
+        mime: String,
+        isRaf: Boolean
+    ): Uri? {
+        val settings = TetherSettingsStore.load(context)
+        val picturesDir = settings.relativePicturesDir()
+        val primaryValues = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, picturesDir)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val primaryUri = runCatching {
+            resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), primaryValues)
+        }.getOrNull()
+        if (primaryUri != null || !isRaf) return primaryUri
+
+        // Fallback for Android versions that reject custom RAW MIME types in MediaStore.Images:
+        // MediaStore.Files requires Documents or Download as the primary directory.
+        val documentsDir = settings.relativeDocumentsDir()
+        val fallbackValues = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, documentsDir)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        return runCatching {
+            resolver.insert(MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), fallbackValues)
+        }.getOrNull()
+    }
+
+    private fun parseExifSummary(jpegBytes: ByteArray): ExifSummary {
+        return runCatching {
+            val exif = ExifInterface(ByteArrayInputStream(jpegBytes))
+            val iso = exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS)
+            val expSec = exif.getAttributeDouble(ExifInterface.TAG_EXPOSURE_TIME, 0.0)
+            val shutter = when {
+                expSec <= 0.0 -> null
+                expSec >= 1.0 -> "${"%.1f".format(expSec)}s"
+                else -> "1/${(1.0 / expSec).roundToInt()}s"
+            }
+            val fNum = exif.getAttributeDouble(ExifInterface.TAG_F_NUMBER, 0.0)
+            val aperture = if (fNum > 0.0) "f/${"%.1f".format(fNum)}" else null
+            val focal = exif.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, 0.0)
+            val focalStr = if (focal > 0.0) "${focal.roundToInt()}mm" else null
+            val film = parseFujiFilmSimulation(exif.getAttributeBytes(ExifInterface.TAG_MAKER_NOTE))
+            ExifSummary(iso = iso, shutter = shutter, aperture = aperture, focalLength = focalStr, filmSimulation = film)
+        }.getOrDefault(ExifSummary())
+    }
+
+    private fun parseFujiFilmSimulation(makerNote: ByteArray?): String? {
+        if (makerNote == null || makerNote.size < 14) return null
+        if (String(makerNote, 0, 8, Charsets.US_ASCII) != "FUJIFILM") return null
+        val buf = ByteBuffer.wrap(makerNote).order(ByteOrder.LITTLE_ENDIAN)
+        val ifdStart = buf.getInt(8)
+        if (ifdStart !in 12..(makerNote.size - 2)) return null
+        fun u16(offset: Int): Int = buf.getShort(offset).toInt() and 0xFFFF
+        val count = u16(ifdStart)
+        if (count > (makerNote.size - ifdStart - 2) / 12) return null
+
+        var simulation: String? = null
+        var monochrome: String? = null
+        for (i in 0 until count) {
+            val entry = ifdStart + 2 + i * 12
+            if (u16(entry + 2) != 3 || buf.getInt(entry + 4) != 1) continue
+            val value = u16(entry + 8)
+            when (u16(entry)) {
+                0x1401 -> simulation = when (value) {
+                    0 -> "PROVIA"
+                    0x120 -> "ASTIA"
+                    0x200, 0x400 -> "Velvia"
+                    0x500 -> "PRO Neg. Std"
+                    0x501 -> "PRO Neg. Hi"
+                    0x600 -> "CLASSIC CHROME"
+                    0x700 -> "ETERNA"
+                    0x800 -> "CLASSIC Neg."
+                    0x900 -> "ETERNA Bleach"
+                    0xA00 -> "NOSTALGIC Neg."
+                    0xB00 -> "REALA ACE"
+                    else -> null
+                }
+                0x1003 -> monochrome = when (value) {
+                    in 0x300..0x303 -> "B&W" + listOf("", " + R", " + Ye", " + G")[value and 3]
+                    in 0x500..0x503 -> "ACROS" + listOf("", " + R", " + Ye", " + G")[value and 3]
+                    0x310 -> "SEPIA"
+                    else -> null
+                }
+            }
+        }
+        return monochrome ?: simulation
+    }
+
+    suspend fun loadPreviewBitmap(photo: CapturedPhoto): Bitmap? = withContext(Dispatchers.IO) {
+        photo.previewBitmap?.let { return@withContext it }
+        val uri = photo.jpegUri ?: photo.rafUri ?: return@withContext null
+        runCatching {
+            val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: return@runCatching null
+            val jpegBytes = if (photo.jpegUri != null) {
+                rawBytes
+            } else {
+                RafEmbeddedJpegExtractor.extract(rawBytes) ?: return@runCatching null
+            }
+            decodeSampledBitmap(jpegBytes, maxDim = 2048)
+        }.getOrNull()
+    }
+
+    private fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        var sample = 1
+        while (opts.outWidth / sample > maxDim || opts.outHeight / sample > maxDim) {
+            sample *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+    }
+
+    companion object {
+        private const val MAX_IN_MEMORY_PREVIEWS = 12
+    }
+}

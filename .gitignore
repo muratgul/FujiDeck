@@ -1,0 +1,14 @@
+*.iml
+.gradle
+/local.properties
+/.idea/
+.DS_Store
+/build
+/app/build
+/ptp-core/build
+/captures
+.cxx/
+*.apk
+*.aab
+/.signing/
+/signing.properties
