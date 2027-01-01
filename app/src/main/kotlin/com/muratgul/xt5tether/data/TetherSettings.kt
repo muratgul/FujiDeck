@@ -12,12 +12,12 @@ data class TetherSettings(
 ) {
     fun relativePicturesDir(): String {
         val clean = sessionName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
-        return if (clean.isEmpty()) "Pictures/XT5 Tether" else "Pictures/XT5 Tether/$clean"
+        return if (clean.isEmpty()) "Pictures/FujiDeck" else "Pictures/FujiDeck/$clean"
     }
 
     fun relativeDocumentsDir(): String {
         val clean = sessionName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
-        return if (clean.isEmpty()) "Documents/XT5 Tether" else "Documents/XT5 Tether/$clean"
+        return if (clean.isEmpty()) "Documents/FujiDeck" else "Documents/FujiDeck/$clean"
     }
 }
 

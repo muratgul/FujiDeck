@@ -304,7 +304,7 @@ private fun DisconnectedView(
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "X-T5 Tether",
+                        text = "FujiDeck",
                         style = MaterialTheme.typography.headlineSmall,
                         color = MaterialTheme.colorScheme.onBackground
                     )
@@ -1290,7 +1290,7 @@ private fun TetherSettingsDialog(
                     value = settings.sessionName,
                     onValueChange = { onSettingsChange(settings.copy(sessionName = it)) },
                     label = { Text("Seans Klasörü") },
-                    placeholder = { Text("XT5 Tether") },
+                    placeholder = { Text("FujiDeck") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )

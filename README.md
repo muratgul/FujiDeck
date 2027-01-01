@@ -22,7 +22,7 @@
 #### USB/PTP Tethering & Data Safety
 - **Instant Still Transfer (`JPEG`, `RAF`, `RAW+JPEG`):** Captured photos are downloaded with higher priority than live view frames as soon as the shutter fires.
 - **Live View Streaming:** Real-time FPS and latency (`ms`) telemetry, plus single-tap HUD show/hide.
-- **Atomic `MediaStore` Writes:** Photos are saved to `Pictures/XT5 Tether` (or your chosen session subfolder) using `IS_PENDING=1`, `fd.sync()`, and byte-size verification so partial files never appear in the gallery on cable disconnect. (`.RAF` files fall back to `Documents/XT5 Tether` on devices that restrict custom RAW MIME types in `MediaStore.Images`.)
+- **Atomic `MediaStore` Writes:** Photos are saved to `Pictures/FujiDeck` (or your chosen session subfolder) using `IS_PENDING=1`, `fd.sync()`, and byte-size verification so partial files never appear in the gallery on cable disconnect. (`.RAF` files fall back to `Documents/FujiDeck` on devices that restrict custom RAW MIME types in `MediaStore.Images`.)
 - **SD Card Safe:** FujiDeck never sends delete or format commands to your SD card; only verified temporary tether buffer objects (`0x10000001`) and live view frames (`0x80000001`) are cleared.
 - **Graceful Disconnect & Friendly Warnings:** Turning off the camera or unplugging USB cleanly stops the foreground service and returns to the connection screen with clear status messages, plus a confirmation dialog before closing an active session.
 - **Memory-Bounded Gallery:** Uses `320px` thumbnails in the gallery strip and keeps `2048px` previews for the most recent 12 shots to prevent `OutOfMemoryError` on long studio sessions, reloading older shots on demand from `MediaStore`.
@@ -46,7 +46,12 @@
 4. **Card Recording Target:** If you want photos saved both on the phone and on the SD card, ensure the camera's tether recording destination is set to **PC + CARD** in the camera menu. (FujiDeck does not alter your camera's card recording setting.)
 5. Connect the phone and camera with a **data-capable USB-C cable**.
 
-> **Compatibility:** Live view and still transfer are verified on a real **Fujifilm X-T5**. Other modern Fujifilm X/GFX bodies with `USB TETHER SHOOTING AUTO` (such as X-H2, X-H2S, X-T4, X-S20, GFX100S, GFX100 II) are expected to work as well; use the in-app **Discovery Log** to inspect `DeviceInfo` and `StorageIDs` on other models.
+### Camera Compatibility & Testing Status
+
+- **Hardware Verified:** Live view streaming and still photo transfer (`JPEG` / `RAF` / `RAW+JPEG`) have been **tested and verified on a real Fujifilm X-T5**.
+- **Other Fujifilm Models:** USB detection is not locked to X-T5 — FujiDeck accepts any Fujifilm camera (`VID 0x04CB`) and uses Fujifilm's standard PTP tether protocol (`USB TETHER SHOOTING AUTO`). Other modern X/GFX bodies with tether shooting support (such as **X-H2, X-H2S, X-T4, X-S20, GFX100S, GFX100 II, GFX50S II**) are expected to work as well.
+- **Models Without Tether Mode:** Cameras that do not offer `USB TETHER SHOOTING AUTO` (e.g., models with only Card Reader / Webcam USB modes) are not supported.
+- **Testing Another Body:** You can use the in-app **Discovery Log** to export `DeviceInfo` and `StorageIDs` if you test on a different Fujifilm model.
 
 ### Architecture
 
@@ -95,7 +100,7 @@ NDK veya `libgphoto2` derlemesi kullanmadan doğrudan **Android USB Host API** v
 #### USB/PTP Tether & Veri Güvenliği
 - **Anlık Çekim Aktarımı (`JPEG`, `RAF`, `RAW+JPEG`):** Deklanşöre basıldığında çekilen kareler canlı görüntüden öncelikli olarak telefona aktarılır.
 - **Canlı İzleme (`Live View`):** Gerçek zamanlı FPS ve gecikme (`ms`) göstergesi, ekrana tek dokunuşla HUD gizleme/gösterme.
-- **Güvenli `MediaStore` Kayıt:** Dosyalar `Pictures/XT5 Tether` (veya seçilen seans alt klasörü) içine `IS_PENDING=1` + `fd.sync()` + boyut doğrulaması ile yazılır; kablo çıkarsa yarım dosya galeriye düşmez. (`.RAF` dosyaları cihaz uyumluluğuna göre `Pictures` veya `Documents/XT5 Tether` altına kaydedilir.)
+- **Güvenli `MediaStore` Kayıt:** Dosyalar `Pictures/FujiDeck` (veya seçilen seans alt klasörü) içine `IS_PENDING=1` + `fd.sync()` + boyut doğrulaması ile yazılır; kablo çıkarsa yarım dosya galeriye düşmez. (`.RAF` dosyaları cihaz uyumluluğuna göre `Pictures` veya `Documents/FujiDeck` altına kaydedilir.)
 - **Hafıza Kartına Dokunmaz:** SD karttaki dosyalara silme/biçimlendirme komutu gönderilmez; yalnızca doğrulanmış geçici tether tampon nesneleri (`0x10000001`) ve canlı görüntü tamponu (`0x80000001`) temizlenir.
 - **Kullanıcı Dostu Bağlantı Yönetimi:** Makine kapatıldığında veya USB kablosu çekildiğinde servis temiz şekilde sonlanır; güvenli bağlantı kesme onay diyalogu ve anlaşılır Türkçe durum/hata mesajları sunar.
 - **Bellek Koruması:** Uzun çekim seanslarında OOM oluşmaması için galeride küçük önizlemeler (`320px`), aktif son 12 karede yüksek çözünürlüklü önizleme (`2048px`) tutulur; eski kareler seçildiğinde `MediaStore`'dan anlık yüklenir.
@@ -119,7 +124,12 @@ NDK veya `libgphoto2` derlemesi kullanmadan doğrudan **Android USB Host API** v
 4. **Kayıt Hedefi:** Fotoğrafların hem telefona aktarılmasını hem de SD karta kaydedilmesini istiyorsanız kamera menüsünden tether kayıt hedefinin **PC + CARD** olduğundan emin olun. (Uygulama kameranın kayıt hedefi ayarını değiştirmez.)
 5. Telefon ile makineyi veri aktarımını destekleyen bir **USB-C kablosu** ile bağlayın.
 
-> **Uyumluluk Notu:** Gerçek **Fujifilm X-T5** üzerinde canlı izleme ve dosya aktarımı doğrulanmıştır. `USB TETHER SHOOTING AUTO` destekleyen diğer modern Fujifilm gövdelerinde de (X-H2, X-H2S, X-T4, X-S20, GFX serisi vb.) çalışması beklenir; farklı modellerde doğrulama için uygulama içindeki **Keşif Logu** paylaşılabilir.
+### Kamera Uyumluluğu ve Test Durumu
+
+- **Gerçek Donanım Doğrulaması:** Canlı izleme (`Live View`) ve anlık fotoğraf aktarımı (`JPEG` / `RAF` / `RAW+JPEG`) **gerçek Fujifilm X-T5 üzerinde test edilmiş ve doğrulanmıştır**.
+- **Diğer Fujifilm Modelleri:** USB algılama yalnızca X-T5'e kilitli değildir — FujiDeck tüm Fujifilm makineleri (`VID 0x04CB`) tanır ve Fujifilm'in standart PTP tether protokolünü (`USB TETHER SHOOTING AUTO`) kullanır. Tether çekim desteği bulunan diğer modern X/GFX gövdelerinde de (**X-H2, X-H2S, X-T4, X-S20, GFX100S, GFX100 II, GFX50S II** vb.) çalışması beklenir.
+- **Tether Modu Olmayan Modeller:** Menüsünde `USB TETHER SHOOTING AUTO` bulunmayan (yalnızca Kart Okuyucu / Webcam modu sunan) makineler desteklenmez.
+- **Farklı Model Testi:** Başka bir Fujifilm gövdede test ederken uygulama içindeki **Keşif Logunu Paylaş** özelliği ile `DeviceInfo` ve `StorageIDs` bilgilerini dışa aktarabilirsiniz.
 
 ### Derleme, Test ve Release İmzalama
 

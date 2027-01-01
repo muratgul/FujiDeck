@@ -54,7 +54,7 @@ data class CapturedPhoto(
 }
 
 /**
- * Saves downloaded JPEG and RAF files into MediaStore (Pictures/XT5 Tether)
+ * Saves downloaded JPEG and RAF files into MediaStore (Pictures/FujiDeck)
  * using IS_PENDING=1 + fd.sync() so partial transfers never appear in the gallery.
  */
 class MediaStorePhotoRepository(private val context: Context) {
