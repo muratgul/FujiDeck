@@ -6,6 +6,7 @@ import com.muratgul.xt5tether.ptp.FujiSession
 import com.muratgul.xt5tether.ptp.PtpConstants
 import com.muratgul.xt5tether.ptp.PtpIpHandshakeResult
 import com.muratgul.xt5tether.ptp.PtpIpSession
+import kotlinx.coroutines.delay
 import java.io.File
 import java.time.Instant
 
@@ -33,12 +34,31 @@ object WifiDiscoveryRunner {
         val timestamp = Instant.now().toString()
 
         return try {
-            handshake = session.connectAndInit(host = host, port = port, timeoutMs = 6000)
+            val localIpv4 = AndroidPtpIpTransport.findLocalWifiIpv4(context)?.address
+                ?: throw IllegalStateException("Aktif Wi-Fi ağı bulunamadı. Önce telefonunuzu kamerayla aynı Wi-Fi ağına bağlayın.")
+            val pcssHits = WifiCameraDiscovery.discoverPcssCameras(
+                context = context,
+                preferredHost = host,
+                listenTimeoutMs = 2500,
+                stopAfterFirst = true
+            )
+            val resolvedHost = pcssHits.firstOrNull()?.host ?: host
+            val resolvedPort = pcssHits.firstOrNull()?.port ?: port
+            if (pcssHits.isNotEmpty()) {
+                delay(250L)
+            }
+
+            handshake = session.connectAndInitFujiPcss(
+                host = resolvedHost,
+                port = resolvedPort,
+                localIpv4 = localIpv4,
+                timeoutMs = 6000
+            )
             val fuji = FujiSession(session)
             val discovery = fuji.discover(
                 usbVendorId = PtpConstants.FUJI_VENDOR_ID,
                 usbProductId = PtpConstants.FUJI_XT5_PRODUCT_ID,
-                usbDeviceName = "ptpip://$host:$port",
+                usbDeviceName = "ptpip://$resolvedHost:$resolvedPort",
                 timestampIso = timestamp
             )
             runCatching { fuji.close() }

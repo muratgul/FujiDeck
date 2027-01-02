@@ -18,6 +18,10 @@ private class FakePtpIpTransport : PtpIpTransport {
     val writtenCommands = mutableListOf<ByteArray>()
     val writtenEvents = mutableListOf<ByteArray>()
 
+    fun enqueueRawCommandBytes(bytes: ByteArray) {
+        cmdIn.write(bytes)
+    }
+
     fun enqueueCommandPacket(type: Int, payload: ByteArray = ByteArray(0)) {
         cmdIn.write(PtpIpCodec.frame(type, payload))
     }
@@ -197,5 +201,52 @@ class PtpIpSessionTest {
             threw = e.message.orEmpty().contains("boyutu uyuşmazlığı")
         }
         assertTrue(threw)
+    }
+
+    @Test
+    fun `connectAndInitFujiPcss retries 0x2019 busy and uses USB-style PTP containers`() = runTest {
+        val transport = FakePtpIpTransport()
+        val busyPayload = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(PtpConstants.RESP_DEVICE_BUSY)
+            .array()
+        transport.enqueueCommandPacket(PtpIpConstants.PKT_INIT_FAIL, busyPayload)
+
+        // 60-byte Fujifilm PCSS ACK body (connNum=0, 16B GUID, "X-T5" UTF-16LE zero-padded to 60B)
+        val fujiAck = ByteArray(60)
+        "X-T5".forEachIndexed { idx, ch ->
+            fujiAck[20 + idx * 2] = ch.code.toByte()
+        }
+        transport.enqueueCommandPacket(PtpIpConstants.PKT_INIT_COMMAND_ACK, fujiAck)
+
+        // Enqueue 12-byte USB-style PTP Data + Response containers for GetDeviceInfo
+        val dataPayload = byteArrayOf(0x0A, 0x0B, 0x0C)
+        transport.enqueueRawCommandBytes(
+            PtpPacket.encodeData(PtpConstants.OP_GET_DEVICE_INFO, 1L, dataPayload)
+        )
+        val respContainer = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(12)
+            .putShort(PtpConstants.CONTAINER_RESPONSE.toShort())
+            .putShort(PtpConstants.RESP_OK.toShort())
+            .putInt(1)
+            .array()
+        transport.enqueueRawCommandBytes(respContainer)
+
+        val session = PtpIpSession(transport)
+        val handshake = session.connectAndInitFujiPcss(
+            host = "192.168.1.175",
+            port = PtpIpConstants.DEFAULT_PORT,
+            localIpv4 = byteArrayOf(192.toByte(), 168.toByte(), 1, 210.toByte()),
+            clientName = "FujiDeck"
+        )
+
+        assertEquals("X-T5", handshake.cameraName)
+        assertEquals(0L, handshake.connectionNumber)
+        assertEquals(2, transport.writtenCommands.size)
+        assertEquals(PtpIpConstants.FUJI_PCSS_INIT_PACKET_SIZE, transport.writtenCommands[0].size)
+        assertEquals(0, transport.writtenEvents.size)
+
+        val resp = session.transact(PtpConstants.OP_GET_DEVICE_INFO)
+        assertTrue(resp.isOk)
+        assertArrayEquals(dataPayload, resp.data)
     }
 }

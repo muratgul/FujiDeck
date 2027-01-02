@@ -37,14 +37,14 @@ object WifiDiscoveryStore {
                 port = settings.wifiPort,
                 preferredHost = settings.wifiHost
             )
-            val wifiAvailable = AndroidPtpIpTransport.findWifiNetwork(appContext) != null
+            val wifiAvailable = AndroidPtpIpTransport.hasWifiOrHotspot(appContext)
             _uiState.update {
                 it.copy(
                     isScanning = false,
                     discoveredEndpoints = found,
                     scanNotice = when {
                         !wifiAvailable ->
-                            "Aktif Wi-Fi ağı algılanmadı. Önce kameranın Wi-Fi ağına (veya ortak ağa) bağlanın."
+                            "Aktif Wi-Fi veya Hotspot ağı algılanmadı. Kamerayla aynı Wi-Fi ağına bağlanın veya telefon Hotspot'unu açın."
                         found.isEmpty() ->
                             "Açık PTP/IP (port ${settings.wifiPort}) kamerası bulunamadı. IP'yi elle girip deneyebilirsiniz."
                         else ->

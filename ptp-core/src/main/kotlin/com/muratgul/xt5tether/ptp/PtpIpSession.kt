@@ -13,6 +13,9 @@ import java.util.UUID
  */
 interface PtpIpTransport {
     suspend fun connect(host: String, port: Int = PtpIpConstants.DEFAULT_PORT, timeoutMs: Int = 5000)
+    suspend fun connectCommandOnly(host: String, port: Int = PtpIpConstants.DEFAULT_PORT, timeoutMs: Int = 5000) {
+        connect(host, port, timeoutMs)
+    }
     suspend fun writeCommand(bytes: ByteArray, timeoutMs: Int = 5000)
     suspend fun readCommandExact(length: Int, timeoutMs: Int = 5000): ByteArray
     suspend fun writeEvent(bytes: ByteArray, timeoutMs: Int = 5000)
@@ -44,11 +47,80 @@ class PtpIpSession(
 ) : PtpClient {
     private val mutex = Mutex()
     private var nextTransactionId: Long = 1L
+    @Volatile private var useFujiUsbContainers: Boolean = false
 
     private fun allocateTxId(): Long {
         val id = nextTransactionId
         nextTransactionId = if (id >= 0xFFFFFFFEL) 1L else id + 1L
         return id
+    }
+
+    /**
+     * Connects using Fujifilm's Wireless Tether Shooting (PCSS) single-socket protocol:
+     * 1. Single TCP socket to [host]:[port] (default 15740)
+     * 2. Fixed 82-byte INIT_COMMAND_REQUEST with Fujifilm PCSS GUID + local IPv4
+     * 3. Retries automatically on INIT_FAIL(0x2019 = Device Busy)
+     * 4. Subsequent PTP transactions use standard 12-byte USB-style PTP containers over TCP.
+     */
+    suspend fun connectAndInitFujiPcss(
+        host: String,
+        port: Int = PtpIpConstants.DEFAULT_PORT,
+        localIpv4: ByteArray,
+        clientName: String = "FujiDeck",
+        timeoutMs: Int = 6000,
+        maxBusyRetries: Int = 8
+    ): PtpIpHandshakeResult {
+        val trace = mutableListOf<String>()
+        trace += "Fujifilm PCSS TCP bağlanıyor: $host:$port"
+        transport.connectCommandOnly(host, port, timeoutMs)
+        trace += "Tekil Command soketi açıldı"
+
+        val initCmd = PtpIpCodec.encodeFujiPcssInitCommandRequest(
+            localIpv4 = localIpv4,
+            clientName = clientName
+        )
+
+        var ackPkt: PtpIpPacket? = null
+        for (attempt in 1..maxBusyRetries) {
+            transport.writeCommand(initCmd, timeoutMs)
+            trace += "-> FUJI_PCSS INIT_COMMAND_REQUEST #${attempt} (${initCmd.size} B, name=$clientName)"
+            val pkt = readCommandPacket(timeoutMs)
+            trace += "<- ${PtpIpConstants.packetTypeName(pkt.type)} (${pkt.payload.size} B)"
+            if (pkt.type == PtpIpConstants.PKT_INIT_COMMAND_ACK) {
+                ackPkt = pkt
+                break
+            }
+            if (pkt.type == PtpIpConstants.PKT_INIT_FAIL) {
+                val reason = if (pkt.payload.size >= 4) {
+                    ByteBuffer.wrap(pkt.payload).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                } else -1L
+                if (reason == PtpConstants.RESP_DEVICE_BUSY.toLong() && attempt < maxBusyRetries) {
+                    trace += "   Kamera meşgul (0x2019), 400 ms sonra yeniden deneniyor..."
+                    delay(400L)
+                    continue
+                }
+                throw PtpIpException(
+                    "Fujifilm PCSS INIT_FAIL (reason=${PtpConstants.hex32(reason)})",
+                    failReason = reason
+                )
+            }
+            throw PtpIpException("Beklenmeyen Fujifilm PCSS yanıtı: ${PtpIpConstants.packetTypeName(pkt.type)}")
+        }
+
+        val finalAck = ackPkt ?: throw PtpIpException("Fujifilm PCSS INIT_COMMAND_ACK alınamadı")
+        val ack = PtpIpCodec.decodeInitCommandAck(finalAck.payload)
+        useFujiUsbContainers = true
+        trace += "   conn=${ack.connectionNumber}, cam='${ack.cameraName}', mode=FUJI_PCSS_SINGLE_SOCKET"
+
+        return PtpIpHandshakeResult(
+            host = host,
+            port = port,
+            connectionNumber = ack.connectionNumber,
+            cameraName = ack.cameraName,
+            cameraGuidHex = ack.cameraGuidHex,
+            protocolVersion = ack.protocolVersion,
+            trace = trace
+        )
     }
 
     suspend fun connectAndInit(
@@ -262,6 +334,9 @@ class PtpIpSession(
         outgoingData: ByteArray?,
         timeoutMs: Int
     ): PtpResponse = mutex.withLock {
+        if (useFujiUsbContainers) {
+            return@withLock transactFujiUsbContainer(opCode, params, outgoingData, timeoutMs)
+        }
         val txId = allocateTxId()
         val cmdBytes = PtpIpCodec.encodeCmdRequest(
             opCode = opCode,
@@ -347,6 +422,60 @@ class PtpIpSession(
         }
         @Suppress("UNREACHABLE_CODE")
         error("Unreachable")
+    }
+
+    private suspend fun transactFujiUsbContainer(
+        opCode: Int,
+        params: List<Long>,
+        outgoingData: ByteArray?,
+        timeoutMs: Int
+    ): PtpResponse {
+        val txId = allocateTxId()
+        val cmdBytes = PtpPacket.encodeCommand(opCode, txId, params)
+        transport.writeCommand(cmdBytes, timeoutMs)
+
+        if (outgoingData != null) {
+            val dataBytes = PtpPacket.encodeData(opCode, txId, outgoingData)
+            transport.writeCommand(dataBytes, timeoutMs)
+        }
+
+        var responseData: ByteArray? = null
+        while (true) {
+            val header = transport.readCommandExact(PtpConstants.HEADER_SIZE, timeoutMs)
+            val buf = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+            val totalLen = buf.int
+            val type = buf.short.toInt() and 0xFFFF
+            val code = buf.short.toInt() and 0xFFFF
+            val respTxId = buf.int.toLong() and 0xFFFFFFFFL
+            require(totalLen in PtpConstants.HEADER_SIZE..MAX_PACKET_BYTES) {
+                "Geçersiz PTP/IP konteyner uzunluğu: $totalLen (max=$MAX_PACKET_BYTES)"
+            }
+            val payloadLen = totalLen - PtpConstants.HEADER_SIZE
+            val payload = if (payloadLen > 0) transport.readCommandExact(payloadLen, timeoutMs) else ByteArray(0)
+            when (type) {
+                PtpConstants.CONTAINER_DATA -> {
+                    if (respTxId != txId) {
+                        throw PtpIpException("PTP/IP DATA transaction ID uyuşmazlığı: beklenen=$txId, gelen=$respTxId")
+                    }
+                    responseData = payload
+                }
+                PtpConstants.CONTAINER_RESPONSE -> {
+                    if (respTxId != txId) {
+                        throw PtpIpException("PTP/IP RESPONSE transaction ID uyuşmazlığı: beklenen=$txId, gelen=$respTxId")
+                    }
+                    val respParams = PtpPacket.decodeUint32Params(payload)
+                    return PtpResponse(
+                        code = code,
+                        transactionId = respTxId,
+                        params = respParams,
+                        data = responseData
+                    )
+                }
+                else -> {
+                    throw PtpIpException("Beklenmeyen PTP/IP konteyner tipi: $type (code=${PtpConstants.hex16(code)})")
+                }
+            }
+        }
     }
 
     private suspend fun readCommandPacket(timeoutMs: Int): PtpIpPacket {

@@ -19,6 +19,24 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.CollectionsBookmark
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -26,7 +44,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.launch
 import androidx.core.content.ContextCompat
@@ -36,6 +56,10 @@ import com.muratgul.xt5tether.data.TetherSettingsStore
 import com.muratgul.xt5tether.discovery.CrashLogger
 import com.muratgul.xt5tether.discovery.DiscoveryLogger
 import com.muratgul.xt5tether.ptp.PtpConstants
+import com.muratgul.xt5tether.recipe.data.RecipeStudioStore
+import com.muratgul.xt5tether.recipe.data.RecipeStudioTab
+import com.muratgul.xt5tether.recipe.ui.RecipeStudioHost
+import com.muratgul.xt5tether.recipe.ui.theme.DarkroomColors
 import com.muratgul.xt5tether.service.TetherForegroundService
 import com.muratgul.xt5tether.service.TetherSessionStore
 import com.muratgul.xt5tether.service.TetherUiState
@@ -50,6 +74,23 @@ class MainActivity : ComponentActivity() {
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* best effort */ }
+
+    private val blePermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            RecipeStudioStore.refreshBlePermissionState(applicationContext)
+        }
+
+    private fun requestBlePermissions() {
+        val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT
+            )
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        blePermissionLauncher.launch(perms)
+    }
 
     private var onAudioPermissionResult: ((Boolean) -> Unit)? = null
     private val audioPermissionLauncher =
@@ -116,97 +157,181 @@ class MainActivity : ComponentActivity() {
                 val isDarkScreen = state is TetherUiState.Connected ||
                     settings.themeMode == com.muratgul.xt5tether.ui.theme.AppThemeMode.DARK ||
                     (settings.themeMode == com.muratgul.xt5tether.ui.theme.AppThemeMode.SYSTEM && systemDark)
+                DarkroomColors.applyDarkTheme(isDarkScreen)
                 SideEffect {
                     val controller = WindowCompat.getInsetsController(window, view)
                     controller.isAppearanceLightStatusBars = !isDarkScreen
                     controller.isAppearanceLightNavigationBars = !isDarkScreen
                 }
                 val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-                TetherScreen(
-                    state = state,
-                    settings = settings,
-                    maxBrightness = maxBrightness,
-                    isDebuggable = isDebuggable,
-                    onSettingsChange = { updated ->
-                        settings = updated
-                        TetherSettingsStore.save(this, updated)
-                    },
-                    onToggleMaxBrightness = { maxBrightness = !maxBrightness },
-                    onTogglePhotoStar = { baseName ->
-                        uiScope.launch { TetherSessionStore.togglePhotoStar(baseName) }
-                    },
-                    onConnectClick = { requestConnect() },
-                    onConnectSimulatedClick = { startSimulatedService() },
-                    wifiUiState = wifiUiState,
-                    onScanWifiClick = {
-                        WifiDiscoveryStore.scan(
-                            appContext = applicationContext,
-                            settings = settings,
-                            onHostUpdated = { settings = it }
-                        )
-                    },
-                    onRunWifiDiscoveryClick = { host, port ->
-                        WifiDiscoveryStore.runDiscovery(
-                            appContext = applicationContext,
-                            settings = settings,
-                            host = host,
-                            port = port,
-                            onSettingsUpdated = { settings = it }
-                        )
-                    },
-                    onConnectWifiTetherClick = { host, port ->
-                        val updated = settings.copy(wifiHost = host, wifiPort = port)
-                        settings = updated
-                        TetherSettingsStore.save(this, updated)
-                        startWifiTetherService(host, port)
-                    },
-                    crashLogFile = crashLogFile,
-                    onShareCrashLogClick = { file ->
-                        val share = CrashLogger.createShareIntent(this, file)
-                        startActivity(Intent.createChooser(share, "Hata Logunu Paylaş"))
-                    },
-                    onDismissCrashLogClick = {
-                        CrashLogger.clearCrashLog(this)
-                        crashLogFile = null
-                    },
-                    onImportCubeLut = { callback ->
-                        onLutPickedCallback = callback
-                        cubeLutPickerLauncher.launch(arrayOf("*/*"))
-                    },
-                    audioReading = audioLevelMonitor.reading.collectAsStateWithLifecycle().value,
-                    rtmpState = rtmpLiveStreamer.state.collectAsStateWithLifecycle().value,
-                    onSetAudioMeterEnabled = { enabled, onResult ->
-                        if (!enabled) {
-                            audioLevelMonitor.stop()
-                            onResult(false)
-                        } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                            audioLevelMonitor.start()
-                            onResult(true)
-                        } else {
-                            onAudioPermissionResult = { granted ->
-                                if (granted) audioLevelMonitor.start()
-                                onResult(granted)
+                var activeMainTab by remember { mutableStateOf(0) } // 0=Tether, 1=BLE Slot, 2=Tariflerim, 3=Kütüphane, 4=Editör
+                val showFullScreenTether = state is TetherUiState.Connected || state is TetherUiState.Connecting
+
+                val renderTetherScreen: @Composable () -> Unit = {
+                    TetherScreen(
+                        state = state,
+                        settings = settings,
+                        maxBrightness = maxBrightness,
+                        isDebuggable = isDebuggable,
+                        onSettingsChange = { updated ->
+                            settings = updated
+                            TetherSettingsStore.save(this, updated)
+                        },
+                        onToggleMaxBrightness = { maxBrightness = !maxBrightness },
+                        onTogglePhotoStar = { baseName ->
+                            uiScope.launch { TetherSessionStore.togglePhotoStar(baseName) }
+                        },
+                        onConnectClick = { requestConnect() },
+                        onConnectSimulatedClick = { startSimulatedService() },
+                        wifiUiState = wifiUiState,
+                        onScanWifiClick = {
+                            WifiDiscoveryStore.scan(
+                                appContext = applicationContext,
+                                settings = settings,
+                                onHostUpdated = { settings = it }
+                            )
+                        },
+                        onRunWifiDiscoveryClick = { host, port ->
+                            WifiDiscoveryStore.runDiscovery(
+                                appContext = applicationContext,
+                                settings = settings,
+                                host = host,
+                                port = port,
+                                onSettingsUpdated = { settings = it }
+                            )
+                        },
+                        onConnectWifiTetherClick = { host, port ->
+                            val updated = settings.copy(wifiHost = host, wifiPort = port)
+                            settings = updated
+                            TetherSettingsStore.save(this, updated)
+                            startWifiTetherService(host, port)
+                        },
+                        crashLogFile = crashLogFile,
+                        onShareCrashLogClick = { file ->
+                            val share = CrashLogger.createShareIntent(this, file)
+                            startActivity(Intent.createChooser(share, "Hata Logunu Paylaş"))
+                        },
+                        onDismissCrashLogClick = {
+                            CrashLogger.clearCrashLog(this)
+                            crashLogFile = null
+                        },
+                        onImportCubeLut = { callback ->
+                            onLutPickedCallback = callback
+                            cubeLutPickerLauncher.launch(arrayOf("*/*"))
+                        },
+                        audioReading = audioLevelMonitor.reading.collectAsStateWithLifecycle().value,
+                        rtmpState = rtmpLiveStreamer.state.collectAsStateWithLifecycle().value,
+                        onSetAudioMeterEnabled = { enabled, onResult ->
+                            if (!enabled) {
+                                audioLevelMonitor.stop()
+                                onResult(false)
+                            } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                audioLevelMonitor.start()
+                                onResult(true)
+                            } else {
+                                onAudioPermissionResult = { granted ->
+                                    if (granted) audioLevelMonitor.start()
+                                    onResult(granted)
+                                }
+                                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                             }
-                            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        onSubmitRtmpFrame = { bmp -> rtmpLiveStreamer.submitFrame(bmp) },
+                        onStartRtmpStream = { url, key, fps -> rtmpLiveStreamer.start(serverUrl = url, streamKey = key, fps = fps) },
+                        onStopRtmpStream = { rtmpLiveStreamer.stop() },
+                        onToggleLiveView = { enabled -> TetherSessionStore.setLiveViewEnabled(enabled) },
+                        onSimulatedShot = { mode -> TetherSessionStore.triggerSimulatedShot(mode) },
+                        onSharePhotoClick = { uri -> sharePhotoUri(uri) },
+                        onShareLogClick = { file ->
+                            val share = DiscoveryLogger.createShareIntent(this, file)
+                            startActivity(Intent.createChooser(share, "Keşif Logunu Paylaş"))
+                        },
+                        onDisconnectClick = {
+                            val stopIntent = Intent(this, TetherForegroundService::class.java).apply {
+                                action = TetherForegroundService.ACTION_STOP
+                            }
+                            startService(stopIntent)
                         }
-                    },
-                    onSubmitRtmpFrame = { bmp -> rtmpLiveStreamer.submitFrame(bmp) },
-                    onStartRtmpStream = { url, key, fps -> rtmpLiveStreamer.start(serverUrl = url, streamKey = key, fps = fps) },
-                    onStopRtmpStream = { rtmpLiveStreamer.stop() },
-                    onToggleLiveView = { enabled -> TetherSessionStore.setLiveViewEnabled(enabled) },
-                    onSimulatedShot = { mode -> TetherSessionStore.triggerSimulatedShot(mode) },
-                    onSharePhotoClick = { uri -> sharePhotoUri(uri) },
-                    onShareLogClick = { file ->
-                        val share = DiscoveryLogger.createShareIntent(this, file)
-                        startActivity(Intent.createChooser(share, "Keşif Logunu Paylaş"))
-                    },
-                    onDisconnectClick = {
-                        val stopIntent = Intent(this, TetherForegroundService::class.java).apply {
-                            action = TetherForegroundService.ACTION_STOP
+                    )
+                }
+
+                if (showFullScreenTether) {
+                    renderTetherScreen()
+                } else {
+                    Scaffold(
+                        containerColor = DarkroomColors.Background,
+                        bottomBar = {
+                            Column {
+                                HorizontalDivider(color = DarkroomColors.Border, thickness = 1.dp)
+                                NavigationBar(
+                                    containerColor = DarkroomColors.Surface,
+                                    tonalElevation = 0.dp
+                                ) {
+                                    val tabs = listOf(
+                                        Triple(0, "Tether", Icons.Rounded.CameraAlt),
+                                        Triple(1, "BLE Slot", Icons.Rounded.Bluetooth),
+                                        Triple(2, "Tariflerim", Icons.Rounded.CollectionsBookmark),
+                                        Triple(3, "Kütüphane", Icons.Rounded.AutoAwesome),
+                                        Triple(4, "Editör", Icons.Rounded.Tune)
+                                    )
+                                    tabs.forEach { (idx, label, icon) ->
+                                        NavigationBarItem(
+                                            selected = activeMainTab == idx,
+                                            onClick = { activeMainTab = idx },
+                                            icon = { Icon(imageVector = icon, contentDescription = label) },
+                                            label = { Text(text = label, maxLines = 1) },
+                                            colors = NavigationBarItemDefaults.colors(
+                                                selectedIconColor = DarkroomColors.FujiGreen,
+                                                selectedTextColor = DarkroomColors.FujiGreen,
+                                                unselectedIconColor = DarkroomColors.TextMuted,
+                                                unselectedTextColor = DarkroomColors.TextMuted,
+                                                indicatorColor = DarkroomColors.FujiGreenContainer
+                                            )
+                                        )
+                                    }
+                                }
+                            }
                         }
-                        startService(stopIntent)
+                    ) { navPadding ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(bottom = navPadding.calculateBottomPadding())
+                        ) {
+                            val mapRecipeTab: (RecipeStudioTab) -> Unit = { tab ->
+                                activeMainTab = when (tab) {
+                                    RecipeStudioTab.CAMERA -> 1
+                                    RecipeStudioTab.MY_RECIPES -> 2
+                                    RecipeStudioTab.LIBRARY -> 3
+                                    RecipeStudioTab.EDITOR -> 4
+                                }
+                            }
+                            when (activeMainTab) {
+                                0 -> renderTetherScreen()
+                                1 -> RecipeStudioHost(
+                                    activeTab = RecipeStudioTab.CAMERA,
+                                    onSelectTab = mapRecipeTab,
+                                    onRequestBlePermissions = { requestBlePermissions() }
+                                )
+                                2 -> RecipeStudioHost(
+                                    activeTab = RecipeStudioTab.MY_RECIPES,
+                                    onSelectTab = mapRecipeTab,
+                                    onRequestBlePermissions = { requestBlePermissions() }
+                                )
+                                3 -> RecipeStudioHost(
+                                    activeTab = RecipeStudioTab.LIBRARY,
+                                    onSelectTab = mapRecipeTab,
+                                    onRequestBlePermissions = { requestBlePermissions() }
+                                )
+                                4 -> RecipeStudioHost(
+                                    activeTab = RecipeStudioTab.EDITOR,
+                                    onSelectTab = mapRecipeTab,
+                                    onRequestBlePermissions = { requestBlePermissions() }
+                                )
+                            }
+                        }
                     }
-                )
+                }
             }
         }
     }

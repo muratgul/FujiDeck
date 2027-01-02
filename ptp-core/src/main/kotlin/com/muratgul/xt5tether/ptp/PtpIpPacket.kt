@@ -10,7 +10,17 @@ import java.util.UUID
  */
 object PtpIpConstants {
     const val DEFAULT_PORT = 15740
+    const val FUJI_PCSS_UDP_DISCOVERY_PORT = 51562
+    const val FUJI_PCSS_TCP_NOTIFY_PORT = 51560
     const val PROTOCOL_VERSION = 0x00010000
+    const val FUJI_PCSS_INIT_PACKET_SIZE = 0x52 // 82 bytes
+
+    val FUJI_PCSS_CLIENT_GUID: ByteArray = byteArrayOf(
+        0xF2.toByte(), 0xE4.toByte(), 0x53.toByte(), 0x8F.toByte(),
+        0xAD.toByte(), 0xA5.toByte(), 0x48.toByte(), 0x5D.toByte(),
+        0x87.toByte(), 0xB2.toByte(), 0x7F.toByte(), 0x0B.toByte(),
+        0xD3.toByte(), 0xD5.toByte(), 0xDE.toByte(), 0xD0.toByte()
+    )
 
     const val PKT_INIT_COMMAND_REQUEST = 0x0001
     const val PKT_INIT_COMMAND_ACK = 0x0002
@@ -102,20 +112,53 @@ object PtpIpCodec {
         return frame(PtpIpConstants.PKT_INIT_COMMAND_REQUEST, out.toByteArray())
     }
 
+    /**
+     * Fujifilm PCSS (Wireless Tether Shooting Fixed) 82-byte (0x52) INIT_COMMAND_REQUEST:
+     * [0x00..0x03] totalLen = 0x52 (LE)
+     * [0x04..0x07] type = 0x01 (INIT_COMMAND_REQUEST, LE)
+     * [0x08..0x17] 16-byte Fujifilm PCSS client GUID
+     * [0x18..0x1B] 4-byte client local IPv4 address
+     * [0x1C..0x51] UTF-16LE client name (max 26 chars, zero-padded to 54 bytes)
+     */
+    fun encodeFujiPcssInitCommandRequest(
+        localIpv4: ByteArray,
+        clientName: String = "FujiDeck"
+    ): ByteArray {
+        require(localIpv4.size == 4) { "localIpv4 must be 4 bytes" }
+        val pkt = ByteArray(PtpIpConstants.FUJI_PCSS_INIT_PACKET_SIZE)
+        val buf = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(PtpIpConstants.FUJI_PCSS_INIT_PACKET_SIZE)
+        buf.putInt(PtpIpConstants.PKT_INIT_COMMAND_REQUEST)
+        buf.put(PtpIpConstants.FUJI_PCSS_CLIENT_GUID)
+        buf.put(localIpv4)
+        val maxChars = clientName.length.coerceAtMost(26)
+        for (i in 0 until maxChars) {
+            val ch = clientName[i].code
+            pkt[0x1C + i * 2] = (ch and 0xFF).toByte()
+            pkt[0x1C + i * 2 + 1] = ((ch ushr 8) and 0xFF).toByte()
+        }
+        return pkt
+    }
+
     fun decodeInitCommandAck(payload: ByteArray): PtpIpInitCommandAck {
-        require(payload.size >= 24) { "INIT_COMMAND_ACK payload too short: ${payload.size}" }
+        require(payload.size >= 20) { "INIT_COMMAND_ACK payload too short: ${payload.size}" }
         val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
         val connNumber = buf.int.toLong() and 0xFFFFFFFFL
         val guidBytes = ByteArray(16)
         buf.get(guidBytes)
         val guidHex = guidBytes.joinToString("") { "%02X".format(it) }
 
-        // Remaining bytes before the trailing uint32 protocolVersion are UTF-16LE null-terminated name
-        val remaining = payload.size - 20
-        val nameEnd = (payload.size - 4).coerceAtLeast(20)
-        val rawName = if (remaining >= 4) payload.copyOfRange(20, nameEnd) else ByteArray(0)
+        // Fujifilm PCSS ACK (60B body) has UTF-16LE camera name zero-padded to the end (no trailing version),
+        // while standard ISO 15740 ACK has a trailing uint32 protocolVersion.
+        val isFujiPcssAck = payload.size == 60 &&
+            payload[payload.size - 1] == 0.toByte() &&
+            payload[payload.size - 2] == 0.toByte() &&
+            payload[payload.size - 3] == 0.toByte() &&
+            payload[payload.size - 4] == 0.toByte()
+        val nameEnd = if (isFujiPcssAck) payload.size else (payload.size - 4).coerceAtLeast(20)
+        val rawName = if (nameEnd > 20) payload.copyOfRange(20, nameEnd) else ByteArray(0)
         val cameraName = decodeNullTerminatedUtf16Le(rawName)
-        val version = if (payload.size >= 24) {
+        val version = if (!isFujiPcssAck && payload.size >= 24) {
             ByteBuffer.wrap(payload, payload.size - 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
         } else {
             0

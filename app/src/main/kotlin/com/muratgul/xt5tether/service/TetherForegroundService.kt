@@ -42,6 +42,7 @@ import com.muratgul.xt5tether.usb.SimCaptureMode
 import com.muratgul.xt5tether.usb.SimulatedFujiTransport
 import com.muratgul.xt5tether.usb.UsbDeviceFinder
 import com.muratgul.xt5tether.wifi.AndroidPtpIpTransport
+import com.muratgul.xt5tether.wifi.WifiCameraDiscovery
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -381,16 +382,35 @@ class TetherForegroundService : Service() {
             while (isActive) {
                 val transport = AndroidPtpIpTransport(applicationContext)
                 try {
+                    val localIpv4 = AndroidPtpIpTransport.findLocalWifiIpv4(applicationContext)?.address
+                        ?: throw IOException("Aktif Wi-Fi ağı bulunamadı. Önce telefonunuzu kameranın Wi-Fi ağına (veya ortak ağa) bağlayın.")
+                    val pcssHits = WifiCameraDiscovery.discoverPcssCameras(
+                        context = applicationContext,
+                        preferredHost = host,
+                        listenTimeoutMs = 2500,
+                        stopAfterFirst = true
+                    )
+                    val targetHost = pcssHits.firstOrNull()?.host ?: host
+                    val targetPort = pcssHits.firstOrNull()?.port ?: port
+                    if (pcssHits.isNotEmpty()) {
+                        kotlinx.coroutines.delay(250L)
+                    }
+
                     val ptpIp = PtpIpSession(transport)
-                    val handshake = ptpIp.connectAndInit(host = host, port = port, timeoutMs = 6000)
+                    val handshake = ptpIp.connectAndInitFujiPcss(
+                        host = targetHost,
+                        port = targetPort,
+                        localIpv4 = localIpv4,
+                        timeoutMs = 6000
+                    )
                     reconnectAttempt = 0
-                    val ifaceSummary = "PTP/IP Wi-Fi ($host:$port) • ${transport.boundWifiSummary} • conn=${handshake.connectionNumber}"
+                    val ifaceSummary = "PTP/IP Wi-Fi ($targetHost:$targetPort) • ${transport.boundWifiSummary} • cam=${handshake.cameraName}"
                     runTetherSession(
                         ptpClient = ptpIp,
                         closeTransport = { transport.close() },
                         vendorId = PtpConstants.FUJI_VENDOR_ID,
                         productId = PtpConstants.FUJI_XT5_PRODUCT_ID,
-                        deviceName = "ptpip://$host:$port",
+                        deviceName = "ptpip://$targetHost:$targetPort",
                         ifaceSummary = ifaceSummary,
                         isSimulated = false,
                         isWifi = true
@@ -402,7 +422,7 @@ class TetherForegroundService : Service() {
                 } catch (e: Exception) {
                     transport.close()
                     closeActiveConnection()
-                    val wifiUp = AndroidPtpIpTransport.findWifiNetwork(applicationContext) != null
+                    val wifiUp = AndroidPtpIpTransport.hasWifiOrHotspot(applicationContext)
                     val transientNet = e is IOException || e is PtpIpException
                     if (transientNet && wifiUp && reconnectAttempt < maxReconnectAttempts) {
                         reconnectAttempt++
@@ -680,7 +700,7 @@ class TetherForegroundService : Service() {
             }
             val msg = e.message.orEmpty()
             return when {
-                msg.contains("Aktif Wi-Fi ağı bulunamadı", ignoreCase = true) -> msg
+                msg.contains("Aktif Wi-Fi", ignoreCase = true) -> msg
                 msg.contains("Fujifilm değil", ignoreCase = true) -> msg
                 e is java.net.SocketTimeoutException ->
                     "Wi-Fi bağlantısı zaman aşımına uğradı. Kamera IP adresini ve Wi-Fi sinyalini kontrol edip tekrar deneyin."
