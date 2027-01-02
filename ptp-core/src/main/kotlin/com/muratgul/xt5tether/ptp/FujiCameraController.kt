@@ -181,8 +181,11 @@ class FujiCameraController(
             val ok = runCatching {
                 ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0304) // Fuji S1+S2 shutter
                 ptp.initiateCapture(0L, 0L)
+                delay(120)
+                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0004) // Fuji S1+S2 release
+                ptp.initiateCapture(0L, 0L)
             }.isSuccess
-            onDiagLog("triggerShutter(0xD208=0x0304 + InitiateCapture): ok=$ok")
+            onDiagLog("triggerShutter(0xD208=0x0304->0x0004 + InitiateCapture): ok=$ok")
             if (ok) return@withHostPriority true
         }
         if (deviceInfo.supportsOperation(PtpConstants.OP_INITIATE_CAPTURE)) {
@@ -217,15 +220,16 @@ class FujiCameraController(
         var movedArea = false
         val propCode = focusAreaPropCode
         if (propCode == PtpConstants.PROP_FUJI_FOCUS_POINT) {
-            // X-T5 0xD347 (FocusPoint) is a PTP String e.g. "3,-1,17" (size/mode, x, y on AF grid).
+            // X-T5 0xD347 (FocusPoint) is a PTP String "x,y,size" e.g. "0,0,17" or "3,-1,17"
+            // where x is signed horizontal offset (-6..+6) and y is signed vertical offset (-4..+4).
             val curRaw = runCatching { ptp.getDevicePropValueRaw(propCode) }.getOrNull()
             val curStr = curRaw?.let { DevicePropDesc.decodePtpString(it) }.orEmpty()
             onDiagLog("FocusPoint(0xD347) current='$curStr'")
             val parts = curStr.split(',')
-            val prefix = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: "3"
-            val x13 = (normX.coerceIn(0f, 1f) * 12f).roundToInt().coerceIn(1, 13)
-            val y9 = (normY.coerceIn(0f, 1f) * 8f).roundToInt().coerceIn(1, 9)
-            val strVal = "$prefix,$x13,$y9"
+            val third = parts.getOrNull(2)?.takeIf { it.isNotBlank() } ?: "17"
+            val xSigned = ((normX.coerceIn(0f, 1f) - 0.5f) * 12f).roundToInt().coerceIn(-6, 6)
+            val ySigned = ((0.5f - normY.coerceIn(0f, 1f)) * 8f).roundToInt().coerceIn(-4, 4)
+            val strVal = "$xSigned,$ySigned,$third"
             val payload = DevicePropDesc.encodePtpString(strVal)
             val setRes = runCatching { ptp.setDevicePropValueRaw(propCode, payload) }
             movedArea = setRes.isSuccess
@@ -247,28 +251,36 @@ class FujiCameraController(
             onDiagLog("setFocusArea(${PtpConstants.hex16(propCode)}, val=${PtpConstants.hex32(packed)}): ok=$movedArea err=${setRes.exceptionOrNull()?.message}")
         }
 
-        // Trigger S1 half-press autofocus using Fujifilm's 0xD208=0x0200 + InitiateCapture sequence.
+        // Trigger S1 half-press autofocus (0xD208=0x0200 + 0x100E) and ALWAYS release S1 (0xD208=0x0004 + 0x100E).
         var afTriggered = false
         if (deviceInfo.supportsProperty(PtpConstants.PROP_RELEASE_GESTURE) &&
             deviceInfo.supportsOperation(PtpConstants.OP_INITIATE_CAPTURE)
         ) {
             val s1Res = runCatching {
-                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0200)
+                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0200) // S1 ON
                 ptp.initiateCapture(0L, 0L)
-                repeat(4) {
-                    delay(100)
-                    if (deviceInfo.supportsProperty(PtpConstants.PROP_AF_STATUS)) {
-                        val st = runCatching { ptp.getDevicePropValueRaw(PtpConstants.PROP_AF_STATUS) }.getOrNull()
-                        val hex = st?.joinToString(" ") { "%02X".format(it) }
-                        onDiagLog("AFStatus(0xD209) poll=$hex")
-                        if (st != null && st.isNotEmpty() && (st[0].toInt() and 0xFF) == 0x02) {
-                            return@repeat
+                try {
+                    repeat(4) {
+                        delay(100)
+                        if (deviceInfo.supportsProperty(PtpConstants.PROP_AF_STATUS)) {
+                            val st = runCatching { ptp.getDevicePropValueRaw(PtpConstants.PROP_AF_STATUS) }.getOrNull()
+                            val hex = st?.joinToString(" ") { "%02X".format(it) }
+                            onDiagLog("AFStatus(0xD209) poll=$hex")
+                            if (st != null && st.isNotEmpty() && (st[0].toInt() and 0xFF) == 0x02) {
+                                return@repeat
+                            }
                         }
+                    }
+                } finally {
+                    // Release S1 so the camera does not stay locked in half-press (0xA002)
+                    runCatching {
+                        ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0004) // S1 OFF
+                        ptp.initiateCapture(0L, 0L)
                     }
                 }
             }
             afTriggered = s1Res.isSuccess
-            onDiagLog("S1 AF(0xD208=0x0200 + 0x100E): ok=$afTriggered err=${s1Res.exceptionOrNull()?.message}")
+            onDiagLog("S1 AF(0x0200->0x0004 + 0x100E): ok=$afTriggered err=${s1Res.exceptionOrNull()?.message}")
         }
 
         movedArea || afTriggered
