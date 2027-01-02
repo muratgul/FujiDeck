@@ -302,7 +302,7 @@ fun AfTargetOverlay(
 }
 
 private enum class ActiveControlPicker {
-    SHUTTER, APERTURE, ISO, EV, WB, KELVIN, FILM_SIM
+    WB, KELVIN, FILM_SIM
 }
 
 @Composable
@@ -316,10 +316,6 @@ fun CameraRemoteControlDock(
     var activePicker by remember { mutableStateOf<ActiveControlPicker?>(null) }
 
     val selectedProp: Pair<String, CameraPropState?> = when (activePicker) {
-        ActiveControlPicker.SHUTTER -> "Enstantane" to cameraState.shutter
-        ActiveControlPicker.APERTURE -> "Diyafram" to cameraState.aperture
-        ActiveControlPicker.ISO -> "ISO" to cameraState.iso
-        ActiveControlPicker.EV -> "Pozlama Telafisi" to cameraState.exposureBias
         ActiveControlPicker.WB -> "Beyaz Dengesi" to cameraState.whiteBalance
         ActiveControlPicker.KELVIN -> "Kelvin (K)" to cameraState.kelvin
         ActiveControlPicker.FILM_SIM -> "Film Simulation" to cameraState.filmSimulation
@@ -458,46 +454,6 @@ fun CameraRemoteControlDock(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    cameraState.shutter?.let {
-                        ExposureCell(
-                            label = "SS",
-                            value = it.currentLabel,
-                            selected = activePicker == ActiveControlPicker.SHUTTER,
-                            onClick = {
-                                activePicker = if (activePicker == ActiveControlPicker.SHUTTER) null else ActiveControlPicker.SHUTTER
-                            }
-                        )
-                    }
-                    cameraState.aperture?.let {
-                        ExposureCell(
-                            label = "F",
-                            value = it.currentLabel,
-                            selected = activePicker == ActiveControlPicker.APERTURE,
-                            onClick = {
-                                activePicker = if (activePicker == ActiveControlPicker.APERTURE) null else ActiveControlPicker.APERTURE
-                            }
-                        )
-                    }
-                    cameraState.iso?.let {
-                        ExposureCell(
-                            label = "ISO",
-                            value = it.currentLabel,
-                            selected = activePicker == ActiveControlPicker.ISO,
-                            onClick = {
-                                activePicker = if (activePicker == ActiveControlPicker.ISO) null else ActiveControlPicker.ISO
-                            }
-                        )
-                    }
-                    cameraState.exposureBias?.let {
-                        ExposureCell(
-                            label = "EV",
-                            value = it.currentLabel,
-                            selected = activePicker == ActiveControlPicker.EV,
-                            onClick = {
-                                activePicker = if (activePicker == ActiveControlPicker.EV) null else ActiveControlPicker.EV
-                            }
-                        )
-                    }
                     cameraState.whiteBalance?.let {
                         ExposureCell(
                             label = "WB",
@@ -579,16 +535,16 @@ fun CameraRemoteControlDock(
                     }
                 }
 
-                // Vertical divider before hardware triggers
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(30.dp)
-                        .background(GlassBorder)
-                )
-
-                // Remote Shutter Release button (tactile dual-ring)
+                // Vertical divider before hardware trigger
                 if (cameraState.remoteShutterSupported) {
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(30.dp)
+                            .background(GlassBorder)
+                    )
+
+                    // Remote Shutter Release button (tactile dual-ring)
                     Box(
                         modifier = Modifier
                             .size(42.dp)
@@ -600,18 +556,6 @@ fun CameraRemoteControlDock(
                             .clickable { onSendCommand(CameraRemoteCommand.TriggerShutter) }
                     )
                 }
-
-                // Remote Video Record button
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .border(2.dp, AccentRed, CircleShape)
-                        .padding(5.dp)
-                        .clip(if (cameraState.isRecordingVideo) RoundedCornerShape(5.dp) else CircleShape)
-                        .background(AccentRed)
-                        .clickable { onSendCommand(CameraRemoteCommand.ToggleVideoRecord) }
-                )
             }
         }
     }

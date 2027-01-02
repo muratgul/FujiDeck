@@ -314,22 +314,6 @@ fun CinemaToolsDialog(
                     )
                 }
 
-                // Tally border toggle
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column {
-                        Text("Tally Çerçevesi (Kayıt Işığı)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        Text("Video kaydında ekran kenarını kırmızı yakar", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Switch(
-                        checked = config.showTallyBorder,
-                        onCheckedChange = { onConfigChange(config.copy(showTallyBorder = it)) }
-                    )
-                }
-
                 // Audio VU meter toggle
                 Row(
                     modifier = Modifier.fillMaxWidth(),
