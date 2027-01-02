@@ -1200,30 +1200,37 @@ private fun ConnectedTetherView(
             val currentMirror by rememberUpdatedState(mirrorLiveView)
             val currentAnamorphic by rememberUpdatedState(cinemaConfig.anamorphicRatio)
 
-            fun dispatchTouchFocus(tapOffset: Offset) {
+            fun dispatchTouchFocus(tapOffset: Offset): Boolean {
                 val boxW = lvContainerSize.width.toFloat()
                 val boxH = lvContainerSize.height.toFloat()
-                if (boxW <= 0f || boxH <= 0f) return
+                if (boxW <= 0f || boxH <= 0f) return false
+                val bmp = currentLvBmp ?: return false
+                if (bmp.width <= 0 || bmp.height <= 0) return false
+
+                val bmpAspect = (bmp.width.toFloat() * currentAnamorphic) / bmp.height.toFloat()
+                val boxAspect = boxW / boxH
+                val (drawnW, drawnH) = if (bmpAspect > boxAspect) {
+                    boxW to (boxW / bmpAspect)
+                } else {
+                    (boxH * bmpAspect) to boxH
+                }
+                val left = (boxW - drawnW) * 0.5f
+                val top = (boxH - drawnH) * 0.5f
+
+                // Ignore taps outside the actual Live View image frame (black letterbox bars)
+                if (tapOffset.x < left || tapOffset.x > left + drawnW ||
+                    tapOffset.y < top || tapOffset.y > top + drawnH
+                ) {
+                    return false
+                }
+
                 val overlayX = (tapOffset.x / boxW).coerceIn(0f, 1f)
                 val overlayY = (tapOffset.y / boxH).coerceIn(0f, 1f)
+                val nx = ((tapOffset.x - left) / drawnW).coerceIn(0f, 1f)
+                val ny = ((tapOffset.y - top) / drawnH).coerceIn(0f, 1f)
+                val imgX = if (currentMirror) 1f - nx else nx
+                val imgY = ny
 
-                val bmp = currentLvBmp
-                val (imgX, imgY) = if (bmp != null && bmp.width > 0 && bmp.height > 0) {
-                    val bmpAspect = (bmp.width.toFloat() * currentAnamorphic) / bmp.height.toFloat()
-                    val boxAspect = boxW / boxH
-                    val (drawnW, drawnH) = if (bmpAspect > boxAspect) {
-                        boxW to (boxW / bmpAspect)
-                    } else {
-                        (boxH * bmpAspect) to boxH
-                    }
-                    val left = (boxW - drawnW) * 0.5f
-                    val top = (boxH - drawnH) * 0.5f
-                    val nx = ((tapOffset.x - left) / drawnW).coerceIn(0f, 1f)
-                    val ny = ((tapOffset.y - top) / drawnH).coerceIn(0f, 1f)
-                    (if (currentMirror) 1f - nx else nx) to ny
-                } else {
-                    overlayX to overlayY
-                }
                 android.util.Log.i("FujiDiag", "UI dispatchTouchFocus(img=$imgX,$imgY overlay=$overlayX,$overlayY)")
                 TetherSessionStore.sendCameraCommand(
                     CameraRemoteCommand.TouchToFocus(
@@ -1233,6 +1240,7 @@ private fun ConnectedTetherView(
                         overlayNormY = overlayY
                     )
                 )
+                return true
             }
 
             Box(
@@ -1243,7 +1251,9 @@ private fun ConnectedTetherView(
                         detectTapGestures(
                             onTap = { tapOffset ->
                                 if (currentTouchFocusMode) {
-                                    dispatchTouchFocus(tapOffset)
+                                    if (!dispatchTouchFocus(tapOffset)) {
+                                        showHud = !showHud
+                                    }
                                 } else {
                                     showHud = !showHud
                                 }
