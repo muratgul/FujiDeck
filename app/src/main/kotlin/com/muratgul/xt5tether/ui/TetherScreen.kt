@@ -92,6 +92,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.conflate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -197,6 +199,9 @@ fun TetherScreen(
     wifiUiState: WifiUiState,
     onScanWifiClick: () -> Unit,
     onRunWifiDiscoveryClick: (host: String, port: Int) -> Unit,
+    crashLogFile: File?,
+    onShareCrashLogClick: (File) -> Unit,
+    onDismissCrashLogClick: () -> Unit,
     onToggleLiveView: (Boolean) -> Unit,
     onSimulatedShot: (SimCaptureMode) -> Unit,
     onSharePhotoClick: (Uri) -> Unit,
@@ -215,6 +220,9 @@ fun TetherScreen(
             wifiUiState = wifiUiState,
             onScanWifiClick = onScanWifiClick,
             onRunWifiDiscoveryClick = onRunWifiDiscoveryClick,
+            crashLogFile = crashLogFile,
+            onShareCrashLogClick = onShareCrashLogClick,
+            onDismissCrashLogClick = onDismissCrashLogClick,
             onShareLogClick = onShareLogClick
         )
 
@@ -301,6 +309,9 @@ private fun DisconnectedView(
     wifiUiState: WifiUiState,
     onScanWifiClick: () -> Unit,
     onRunWifiDiscoveryClick: (host: String, port: Int) -> Unit,
+    crashLogFile: File?,
+    onShareCrashLogClick: (File) -> Unit,
+    onDismissCrashLogClick: () -> Unit,
     onShareLogClick: (File) -> Unit
 ) {
     var useWifiMode by remember { mutableStateOf(false) }
@@ -338,6 +349,39 @@ private fun DisconnectedView(
                     current = settings.themeMode,
                     onSelect = { onSettingsChange(settings.copy(themeMode = it)) }
                 )
+            }
+
+            if (crashLogFile != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(
+                            1.dp,
+                            MaterialTheme.colorScheme.error.copy(alpha = 0.45f),
+                            RoundedCornerShape(12.dp)
+                        )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Önceki oturumda yerel hata logu kaydedildi.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { onShareCrashLogClick(crashLogFile) }) {
+                            Text("Paylaş", fontSize = 12.sp)
+                        }
+                        TextButton(onClick = onDismissCrashLogClick) {
+                            Text("Sil", fontSize = 12.sp)
+                        }
+                    }
+                }
             }
 
             // Hero Connection Card
@@ -946,16 +990,26 @@ private fun ConnectedTetherView(
         else state.photos.firstOrNull { it.baseName != selectedPhoto.baseName }
     }
 
-    // Analyze Live View frame off the main thread when overlays are active
-    LaunchedEffect(state.liveViewBitmap, showHistogram, showZebra, showPeaking, showFalseColor, selectedPhoto) {
-        val bmp = state.liveViewBitmap
-        if (selectedPhoto == null && bmp != null && (showHistogram || showZebra || showPeaking || showFalseColor)) {
-            lvAnalysis = withContext(Dispatchers.Default) {
-                LiveViewAnalyzer.analyze(bmp, showHistogram, showZebra, showPeaking, showFalseColor)
-            }
-        } else {
+    // Analyze Live View frames off the main thread without cancelling in-flight work on high FPS
+    val latestLiveViewBmp by rememberUpdatedState(state.liveViewBitmap)
+    val anyOverlayActive = showHistogram || showZebra || showPeaking || showFalseColor
+    val isLiveViewVisible = selectedPhoto == null
+    LaunchedEffect(anyOverlayActive, isLiveViewVisible, showHistogram, showZebra, showPeaking, showFalseColor) {
+        if (!isLiveViewVisible || !anyOverlayActive) {
             lvAnalysis = null
+            return@LaunchedEffect
         }
+        snapshotFlow { latestLiveViewBmp }
+            .conflate()
+            .collect { bmp ->
+                lvAnalysis = if (bmp != null) {
+                    withContext(Dispatchers.Default) {
+                        LiveViewAnalyzer.analyze(bmp, showHistogram, showZebra, showPeaking, showFalseColor)
+                    }
+                } else {
+                    null
+                }
+            }
     }
 
     // Auto-show Last Shot + haptic feedback

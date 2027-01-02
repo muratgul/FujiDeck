@@ -312,15 +312,48 @@ class MediaStorePhotoRepository(private val context: Context) {
         photo.previewBitmap?.let { return@withContext it }
         val uri = photo.jpegUri ?: photo.rafUri ?: return@withContext null
         runCatching {
-            val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return@runCatching null
             val jpegBytes = if (photo.jpegUri != null) {
-                rawBytes
+                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             } else {
-                RafEmbeddedJpegExtractor.extract(rawBytes) ?: return@runCatching null
-            }
+                // Stream only the 92-byte RAF header and embedded JPEG slice instead of loading 60-80MB RAF into RAM.
+                context.contentResolver.openInputStream(uri)?.use { inp ->
+                    val header = readExactOrNull(inp, 92) ?: return@use null
+                    val range = RafEmbeddedJpegExtractor.parseHeaderRange(header) ?: return@use null
+                    val toSkip = range.offset - 92L
+                    if (toSkip < 0L || !skipExact(inp, toSkip)) return@use null
+                    readExactOrNull(inp, range.length.toInt())
+                }
+            } ?: return@runCatching null
             decodeSampledBitmap(jpegBytes, maxDim = 2048)
         }.getOrNull()
+    }
+
+    private fun readExactOrNull(inp: java.io.InputStream, length: Int): ByteArray? {
+        if (length <= 0) return null
+        val buf = ByteArray(length)
+        var off = 0
+        while (off < length) {
+            val n = inp.read(buf, off, length - off)
+            if (n < 0) return null
+            off += n
+        }
+        return buf
+    }
+
+    private fun skipExact(inp: java.io.InputStream, bytes: Long): Boolean {
+        var remaining = bytes
+        val scratch = ByteArray(8192)
+        while (remaining > 0L) {
+            val skipped = inp.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val n = inp.read(scratch, 0, minOf(remaining, scratch.size.toLong()).toInt())
+                if (n < 0) return false
+                remaining -= n
+            }
+        }
+        return true
     }
 
     private fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {

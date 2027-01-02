@@ -17,21 +17,26 @@ object RafEmbeddedJpegExtractor {
     private const val OFFSET_JPEG_LEN = 88
     private const val MIN_HEADER_SIZE = 92
 
-    fun extract(rafBytes: ByteArray): ByteArray? {
-        if (rafBytes.size < MIN_HEADER_SIZE) return null
-        for (i in RAF_MAGIC.indices) {
-            if (rafBytes[i] != RAF_MAGIC[i]) return null
-        }
+    data class EmbeddedJpegRange(val offset: Long, val length: Long)
 
-        val buf = ByteBuffer.wrap(rafBytes).order(ByteOrder.BIG_ENDIAN)
+    fun parseHeaderRange(headerBytes: ByteArray): EmbeddedJpegRange? {
+        if (headerBytes.size < MIN_HEADER_SIZE) return null
+        for (i in RAF_MAGIC.indices) {
+            if (headerBytes[i] != RAF_MAGIC[i]) return null
+        }
+        val buf = ByteBuffer.wrap(headerBytes).order(ByteOrder.BIG_ENDIAN)
         val jpegOffset = buf.getInt(OFFSET_JPEG_POS).toLong() and 0xFFFFFFFFL
         val jpegLength = buf.getInt(OFFSET_JPEG_LEN).toLong() and 0xFFFFFFFFL
+        if (jpegOffset < MIN_HEADER_SIZE || jpegLength <= 4 || jpegLength > 32L * 1024L * 1024L) return null
+        return EmbeddedJpegRange(jpegOffset, jpegLength)
+    }
 
-        if (jpegOffset < MIN_HEADER_SIZE || jpegLength <= 4) return null
-        val end = jpegOffset + jpegLength
+    fun extract(rafBytes: ByteArray): ByteArray? {
+        val range = parseHeaderRange(rafBytes) ?: return null
+        val end = range.offset + range.length
         if (end > rafBytes.size.toLong()) return null
 
-        val startInt = jpegOffset.toInt()
+        val startInt = range.offset.toInt()
         val endInt = end.toInt()
         // Verify JPEG SOI marker (0xFF 0xD8)
         if ((rafBytes[startInt].toInt() and 0xFF) != 0xFF ||

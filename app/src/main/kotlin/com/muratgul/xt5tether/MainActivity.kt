@@ -32,6 +32,7 @@ import kotlinx.coroutines.launch
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.muratgul.xt5tether.data.TetherSettingsStore
+import com.muratgul.xt5tether.discovery.CrashLogger
 import com.muratgul.xt5tether.discovery.DiscoveryLogger
 import com.muratgul.xt5tether.ptp.PtpConstants
 import com.muratgul.xt5tether.service.TetherForegroundService
@@ -53,6 +54,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
+        CrashLogger.install(applicationContext)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -69,6 +71,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             var settings by remember { mutableStateOf(TetherSettingsStore.load(this)) }
             var maxBrightness by remember { mutableStateOf(false) }
+            var crashLogFile by remember { mutableStateOf(CrashLogger.getLatestCrashLog(this)) }
             val wifiUiState by WifiDiscoveryStore.uiState.collectAsStateWithLifecycle()
             val uiScope = rememberCoroutineScope()
 
@@ -122,6 +125,15 @@ class MainActivity : ComponentActivity() {
                             port = port,
                             onSettingsUpdated = { settings = it }
                         )
+                    },
+                    crashLogFile = crashLogFile,
+                    onShareCrashLogClick = { file ->
+                        val share = CrashLogger.createShareIntent(this, file)
+                        startActivity(Intent.createChooser(share, "Hata Logunu Paylaş"))
+                    },
+                    onDismissCrashLogClick = {
+                        CrashLogger.clearCrashLog(this)
+                        crashLogFile = null
                     },
                     onToggleLiveView = { enabled -> TetherSessionStore.setLiveViewEnabled(enabled) },
                     onSimulatedShot = { mode -> TetherSessionStore.triggerSimulatedShot(mode) },
