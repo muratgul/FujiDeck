@@ -56,18 +56,30 @@ class PtpSession(
     }
 
     override suspend fun openSession(): PtpResponse {
-        val resp = transactRaw(PtpConstants.OP_OPEN_SESSION, listOf(sessionId))
-        if (resp.isOk) return resp
-        if (resp.code == PtpConstants.RESP_SESSION_ALREADY_OPEN) {
-            // A previous run or interrupted transfer may have left a stale session open on the camera.
-            runCatching { transactRaw(PtpConstants.OP_CLOSE_SESSION) }
-            val retry = transactRaw(PtpConstants.OP_OPEN_SESSION, listOf(sessionId))
-            if (retry.isOk || retry.code == PtpConstants.RESP_SESSION_ALREADY_OPEN) {
-                return retry
+        var lastResp: PtpResponse? = null
+        repeat(4) { attempt ->
+            val resp = transactRaw(PtpConstants.OP_OPEN_SESSION, listOf(sessionId))
+            if (resp.isOk) return resp
+            lastResp = resp
+            when (resp.code) {
+                PtpConstants.RESP_SESSION_ALREADY_OPEN -> {
+                    // A previous run or interrupted transfer may have left a stale session open on the camera.
+                    runCatching { transactRaw(PtpConstants.OP_CLOSE_SESSION) }
+                    delay(120)
+                    val retry = transactRaw(PtpConstants.OP_OPEN_SESSION, listOf(sessionId))
+                    if (retry.isOk || retry.code == PtpConstants.RESP_SESSION_ALREADY_OPEN) {
+                        return retry
+                    }
+                    lastResp = retry
+                }
+                PtpConstants.RESP_DEVICE_BUSY,
+                PtpConstants.RESP_FUJI_INVALID_STATE -> {
+                    if (attempt < 3) delay(200L * (attempt + 1))
+                }
+                else -> throw PtpException(resp.code, PtpConstants.OP_OPEN_SESSION)
             }
-            throw PtpException(retry.code, PtpConstants.OP_OPEN_SESSION)
         }
-        throw PtpException(resp.code, PtpConstants.OP_OPEN_SESSION)
+        throw PtpException(lastResp?.code ?: PtpConstants.RESP_GENERAL_ERROR, PtpConstants.OP_OPEN_SESSION)
     }
 
     override suspend fun closeSession() {
@@ -75,13 +87,13 @@ class PtpSession(
     }
 
     override suspend fun getDeviceInfo(): DeviceInfo {
-        val resp = transact(PtpConstants.OP_GET_DEVICE_INFO)
+        val resp = transactWithBusyRetry(PtpConstants.OP_GET_DEVICE_INFO)
         val data = resp.data ?: throw PtpException(PtpConstants.RESP_GENERAL_ERROR, PtpConstants.OP_GET_DEVICE_INFO, "Missing DeviceInfo payload")
         return DeviceInfo.parse(data)
     }
 
     override suspend fun getStorageIds(): List<Long> {
-        val resp = transact(PtpConstants.OP_GET_STORAGE_IDS)
+        val resp = transactWithBusyRetry(PtpConstants.OP_GET_STORAGE_IDS)
         val data = resp.data ?: return emptyList()
         return PtpByteReader(data).readUint32Array()
     }

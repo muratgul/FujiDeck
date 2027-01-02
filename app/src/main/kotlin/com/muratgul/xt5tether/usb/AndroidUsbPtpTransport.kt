@@ -123,6 +123,9 @@ class AndroidUsbPtpTransport private constructor(
                 )
             }
 
+            // Allow freshly claimed USB-C / PTP interface on Fujifilm bodies to settle before first command.
+            Thread.sleep(150)
+
             val drained = drainStale(connection, bulkIn)
             if (drained > 0) {
                 Log.d("AndroidUsbPtp", "drainStale() -> $drained bytes")

@@ -1,5 +1,6 @@
 package com.muratgul.xt5tether.ptp
 
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -62,6 +63,12 @@ class FujiCameraController(
         else -> PtpConstants.PROP_FUJI_EXPOSURE_BIAS
     }
 
+    private val focusAreaPropCode: Int? = listOf(
+        PtpConstants.PROP_FUJI_FOCUS_AREA,
+        0xD17E
+    ).firstOrNull { deviceInfo.supportsProperty(it) }
+
+    private var cachedFocusAreaDataType: Int? = null
     private val cardStorageId: Long? = storageIds.firstOrNull {
         it != PtpConstants.FUJI_STILL_STORE && it != PtpConstants.FUJI_LIVE_STORE
     } ?: storageIds.firstOrNull()
@@ -157,20 +164,50 @@ class FujiCameraController(
     }
 
     /**
-     * Maps normalized Live View coordinates (0f..1f) to a Fujifilm AF grid coordinate
-     * and dispatches focus area update if supported by the body.
+     * Maps normalized Live View coordinates (0f..1f) to a Fujifilm AF grid coordinate,
+     * writes the focus area using the camera's exact property dataType, and triggers S1 half-press AF.
      */
     suspend fun touchToFocus(normX: Float, normY: Float): Boolean {
         val xGrid = (normX.coerceIn(0f, 1f) * 12f).roundToInt().coerceIn(1, 13)
         val yGrid = (normY.coerceIn(0f, 1f) * 8f).roundToInt().coerceIn(1, 9)
-        val packed = ((xGrid and 0xFF) shl 8) or (yGrid and 0xFF)
-        if (deviceInfo.supportsProperty(PtpConstants.PROP_FUJI_FOCUS_AREA)) {
-            val ok = runCatching {
-                ptp.setDevicePropValueUint16(PtpConstants.PROP_FUJI_FOCUS_AREA, packed)
+
+        var movedArea = false
+        val propCode = focusAreaPropCode
+        if (propCode != null) {
+            val dataType = cachedFocusAreaDataType ?: runCatching {
+                ptp.getDevicePropDesc(propCode).dataType
+            }.getOrNull()?.also { cachedFocusAreaDataType = it } ?: DevicePropDesc.TYPE_UINT32
+
+            val packed = when (dataType) {
+                DevicePropDesc.TYPE_UINT16, DevicePropDesc.TYPE_INT16 ->
+                    (((xGrid and 0xFF) shl 8) or (yGrid and 0xFF)).toLong()
+                else ->
+                    (((xGrid and 0xFFFF) shl 16) or (yGrid and 0xFFFF)).toLong()
+            }
+            val payload = DevicePropDesc.encodeValue(dataType, packed)
+            movedArea = runCatching {
+                ptp.setDevicePropValueRaw(propCode, payload)
             }.isSuccess
-            if (ok) return true
+            if (!movedArea && dataType != DevicePropDesc.TYPE_UINT16) {
+                // Fallback to uint16 packing for bodies that expect 2-byte focus area
+                val altPacked = ((xGrid and 0xFF) shl 8) or (yGrid and 0xFF)
+                movedArea = runCatching {
+                    ptp.setDevicePropValueUint16(propCode, altPacked)
+                }.isSuccess
+            }
         }
-        return false
+
+        // Trigger S1 half-press autofocus so the lens physically drives and locks at the new AF point.
+        var afTriggered = false
+        if (deviceInfo.supportsProperty(PtpConstants.PROP_RELEASE_GESTURE)) {
+            afTriggered = runCatching {
+                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0001)
+                delay(280)
+                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0000)
+            }.isSuccess
+        }
+
+        return movedArea || afTriggered
     }
 
     suspend fun setFaceEyeAf(enabled: Boolean): Boolean {

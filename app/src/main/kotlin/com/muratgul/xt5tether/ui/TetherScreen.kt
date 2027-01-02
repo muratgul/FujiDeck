@@ -1196,6 +1196,44 @@ private fun ConnectedTetherView(
             val lvBmp = state.liveViewBitmap
             var lvContainerSize by remember { mutableStateOf(IntSize.Zero) }
             val currentTouchFocusMode by rememberUpdatedState(touchFocusMode)
+            val currentLvBmp by rememberUpdatedState(lvBmp)
+            val currentMirror by rememberUpdatedState(mirrorLiveView)
+            val currentAnamorphic by rememberUpdatedState(cinemaConfig.anamorphicRatio)
+
+            fun dispatchTouchFocus(tapOffset: Offset) {
+                val boxW = lvContainerSize.width.toFloat()
+                val boxH = lvContainerSize.height.toFloat()
+                if (boxW <= 0f || boxH <= 0f) return
+                val overlayX = (tapOffset.x / boxW).coerceIn(0f, 1f)
+                val overlayY = (tapOffset.y / boxH).coerceIn(0f, 1f)
+
+                val bmp = currentLvBmp
+                val (imgX, imgY) = if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+                    val bmpAspect = (bmp.width.toFloat() * currentAnamorphic) / bmp.height.toFloat()
+                    val boxAspect = boxW / boxH
+                    val (drawnW, drawnH) = if (bmpAspect > boxAspect) {
+                        boxW to (boxW / bmpAspect)
+                    } else {
+                        (boxH * bmpAspect) to boxH
+                    }
+                    val left = (boxW - drawnW) * 0.5f
+                    val top = (boxH - drawnH) * 0.5f
+                    val nx = ((tapOffset.x - left) / drawnW).coerceIn(0f, 1f)
+                    val ny = ((tapOffset.y - top) / drawnH).coerceIn(0f, 1f)
+                    (if (currentMirror) 1f - nx else nx) to ny
+                } else {
+                    overlayX to overlayY
+                }
+                TetherSessionStore.sendCameraCommand(
+                    CameraRemoteCommand.TouchToFocus(
+                        imageNormX = imgX,
+                        imageNormY = imgY,
+                        overlayNormX = overlayX,
+                        overlayNormY = overlayY
+                    )
+                )
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1203,13 +1241,14 @@ private fun ConnectedTetherView(
                     .pointerInput(Unit) {
                         detectTapGestures(
                             onTap = { tapOffset ->
-                                if (currentTouchFocusMode && lvContainerSize.width > 0 && lvContainerSize.height > 0) {
-                                    val nx = (tapOffset.x / lvContainerSize.width.toFloat()).coerceIn(0f, 1f)
-                                    val ny = (tapOffset.y / lvContainerSize.height.toFloat()).coerceIn(0f, 1f)
-                                    TetherSessionStore.sendCameraCommand(CameraRemoteCommand.TouchToFocus(nx, ny))
+                                if (currentTouchFocusMode) {
+                                    dispatchTouchFocus(tapOffset)
                                 } else {
                                     showHud = !showHud
                                 }
+                            },
+                            onLongPress = { tapOffset ->
+                                dispatchTouchFocus(tapOffset)
                             },
                             onDoubleTap = {
                                 if (lvZoomScale > 1.05f) {
@@ -1277,7 +1316,8 @@ private fun ConnectedTetherView(
                         afX = state.cameraState.afTargetX,
                         afY = state.cameraState.afTargetY,
                         afLocked = state.cameraState.afLocked,
-                        touchFocusMode = touchFocusMode
+                        touchFocusMode = touchFocusMode,
+                        onDismissTouchFocus = { touchFocusMode = false }
                     )
 
                     if (cinemaConfig.showTallyBorder && state.cameraState.isRecordingVideo) {
@@ -1490,36 +1530,17 @@ private fun ConnectedTetherView(
                         )
                     }
 
-                    // Landscape Top-Center: Camera Battery / Card / REC / Shutter Angle / LUT Telemetry
-                    Row(
-                        modifier = Modifier.align(Alignment.TopCenter),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CameraTelemetryPill(
-                            cameraState = state.cameraState,
-                            shutterAngleLabel = if (cinemaConfig.showShutterAngle) {
-                                computeShutterAngleLabel(state.cameraState.shutter?.currentLabel, cinemaConfig.projectFps)
-                            } else null,
-                            activeLutLabel = cinemaConfig.activeLut?.name,
-                            anamorphicLabel = if (cinemaConfig.anamorphicRatio > 1.01f) "${cinemaConfig.anamorphicRatio}×" else null
-                        )
-                        Surface(
-                            color = Color(0xC80B0F14),
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier
-                                .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(999.dp))
-                                .clickable { showCinemaToolsDialog = true }
-                        ) {
-                            Text(
-                                text = "LUT / Skop",
-                                color = Color(0xFF38BDF8),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
-                        }
-                    }
+                    // Landscape Top-Center: Unified Camera Telemetry + Cinema/LUT trigger
+                    CameraTelemetryPill(
+                        cameraState = state.cameraState,
+                        shutterAngleLabel = if (cinemaConfig.showShutterAngle) {
+                            computeShutterAngleLabel(state.cameraState.shutter?.currentLabel, cinemaConfig.projectFps)
+                        } else null,
+                        activeLutLabel = cinemaConfig.activeLut?.name,
+                        anamorphicLabel = if (cinemaConfig.anamorphicRatio > 1.01f) "${cinemaConfig.anamorphicRatio}×" else null,
+                        onOpenCinemaTools = { showCinemaToolsDialog = true },
+                        modifier = Modifier.align(Alignment.TopCenter)
+                    )
 
                     // Landscape Bottom-Left: Audio VU Meter + Scope (live) + Simulator pills
                     Column(
@@ -1621,35 +1642,16 @@ private fun ConnectedTetherView(
                             )
                         }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            CameraTelemetryPill(
-                                cameraState = state.cameraState,
-                                shutterAngleLabel = if (cinemaConfig.showShutterAngle) {
-                                    computeShutterAngleLabel(state.cameraState.shutter?.currentLabel, cinemaConfig.projectFps)
-                                } else null,
-                                activeLutLabel = cinemaConfig.activeLut?.name,
-                                anamorphicLabel = if (cinemaConfig.anamorphicRatio > 1.01f) "${cinemaConfig.anamorphicRatio}×" else null
-                            )
-                            Surface(
-                                color = Color(0xC80B0F14),
-                                shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier
-                                    .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(999.dp))
-                                    .clickable { showCinemaToolsDialog = true }
-                            ) {
-                                Text(
-                                    text = "LUT / Skop",
-                                    color = Color(0xFF38BDF8),
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                )
-                            }
-                        }
+                        CameraTelemetryPill(
+                            cameraState = state.cameraState,
+                            shutterAngleLabel = if (cinemaConfig.showShutterAngle) {
+                                computeShutterAngleLabel(state.cameraState.shutter?.currentLabel, cinemaConfig.projectFps)
+                            } else null,
+                            activeLutLabel = cinemaConfig.activeLut?.name,
+                            anamorphicLabel = if (cinemaConfig.anamorphicRatio > 1.01f) "${cinemaConfig.anamorphicRatio}×" else null,
+                            onOpenCinemaTools = { showCinemaToolsDialog = true },
+                            modifier = Modifier.align(Alignment.Start)
+                        )
 
                         if (activePhoto == null) {
                             MonitorToolsPill(

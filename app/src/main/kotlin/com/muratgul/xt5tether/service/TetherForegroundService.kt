@@ -67,7 +67,12 @@ sealed interface CameraRemoteCommand {
     data class SetProperty(val prop: CameraPropState, val value: Long) : CameraRemoteCommand
     data object TriggerShutter : CameraRemoteCommand
     data object ToggleVideoRecord : CameraRemoteCommand
-    data class TouchToFocus(val normX: Float, val normY: Float) : CameraRemoteCommand
+    data class TouchToFocus(
+        val imageNormX: Float,
+        val imageNormY: Float,
+        val overlayNormX: Float = imageNormX,
+        val overlayNormY: Float = imageNormY
+    ) : CameraRemoteCommand
     data class SetFaceEyeAf(val enabled: Boolean) : CameraRemoteCommand
 }
 
@@ -282,14 +287,22 @@ class TetherForegroundService : Service() {
                 } catch (e: Exception) {
                     closeActiveConnection()
                     val stillAttached = UsbDeviceFinder.findFujifilmDevice(usbManager)
-                    val transientIo = e is IOException || e is IllegalStateException
-                    if (transientIo && stillAttached != null && usbManager.hasPermission(stillAttached) && reconnectAttempt < maxReconnectAttempts) {
+                    val transientError = e is IOException ||
+                        e is IllegalStateException ||
+                        (e is com.muratgul.xt5tether.ptp.PtpException && (
+                            e.responseCode == PtpConstants.RESP_DEVICE_BUSY ||
+                                e.responseCode == PtpConstants.RESP_FUJI_INVALID_STATE ||
+                                e.responseCode == PtpConstants.RESP_SESSION_ALREADY_OPEN ||
+                                e.responseCode == PtpConstants.RESP_INVALID_TRANSACTION_ID ||
+                                e.responseCode == PtpConstants.RESP_GENERAL_ERROR
+                            ))
+                    if (transientError && stillAttached != null && usbManager.hasPermission(stillAttached) && reconnectAttempt < maxReconnectAttempts) {
                         reconnectAttempt++
                         activeSessionMode = SessionMode.USB
                         TetherSessionStore.update(
-                            TetherUiState.Connecting("$label (Yeniden bağlanıyor $reconnectAttempt/$maxReconnectAttempts)")
+                            TetherUiState.Connecting("$label (Bağlantı yenileniyor $reconnectAttempt/$maxReconnectAttempts)")
                         )
-                        kotlinx.coroutines.delay(1200L * reconnectAttempt)
+                        kotlinx.coroutines.delay(500L * reconnectAttempt)
                         continue
                     }
 
@@ -574,16 +587,24 @@ class TetherForegroundService : Service() {
                             }
                         }
                         is CameraRemoteCommand.TouchToFocus -> {
-                            val ok = controller.touchToFocus(cmd.normX, cmd.normY)
+                            // Immediately show amber focusing reticle at the exact tapped screen point
                             currentCameraState = currentCameraState.copy(
-                                afTargetX = cmd.normX,
-                                afTargetY = cmd.normY,
+                                afTargetX = cmd.overlayNormX,
+                                afTargetY = cmd.overlayNormY,
+                                afLocked = false
+                            )
+                            TetherSessionStore.updateConnected { it.copy(cameraState = currentCameraState) }
+
+                            val ok = controller.touchToFocus(cmd.imageNormX, cmd.imageNormY)
+                            currentCameraState = currentCameraState.copy(
+                                afTargetX = cmd.overlayNormX,
+                                afTargetY = cmd.overlayNormY,
                                 afLocked = ok
                             )
                             TetherSessionStore.updateConnected {
                                 it.copy(
                                     cameraState = currentCameraState,
-                                    statusNote = if (ok) "AF noktası güncellendi" else "AF noktası kamerada desteklenmiyor"
+                                    statusNote = if (ok) "Netlendi (AF)" else "Makine AF komutunu reddetti (AF-S/AF-C modunu kontrol edin)"
                                 )
                             }
                         }
