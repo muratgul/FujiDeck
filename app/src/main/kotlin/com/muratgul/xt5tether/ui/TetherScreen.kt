@@ -1423,27 +1423,26 @@ private fun ConnectedTetherView(
             photoContentScale = ContentScale.Fit
         }
 
-        // 2. Floating Studio HUD
+        // 2. Floating Studio HUD (Structured 3-zone perimeter layout: Top / Middle / Bottom — zero overlap)
         AnimatedVisibility(
             visible = showHud,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
         ) {
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .safeDrawingPadding()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 if (isLandscape) {
-                    // Landscape Left Edge: ALL status & control buttons on one side without overlapping
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(end = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        horizontalAlignment = Alignment.Start
+                    // Landscape Top Bar: single unified row (Status | Telemetry + LUT/Skop | System Actions)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         TopStatusPill(
                             model = state.discovery.deviceInfo.model,
@@ -1456,9 +1455,45 @@ private fun ConnectedTetherView(
                             hud = hud
                         )
 
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.Top
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CameraTelemetryPill(
+                                cameraState = state.cameraState,
+                                shutterAngleLabel = if (cinemaConfig.showShutterAngle) {
+                                    computeShutterAngleLabel(state.cameraState.shutter?.currentLabel, cinemaConfig.projectFps)
+                                } else null,
+                                activeLutLabel = cinemaConfig.activeLut?.name,
+                                anamorphicLabel = if (cinemaConfig.anamorphicRatio > 1.01f) "${cinemaConfig.anamorphicRatio}×" else null,
+                                onOpenCinemaTools = { showCinemaToolsDialog = true }
+                            )
+                        }
+
+                        SystemActionsPill(
+                            vertical = false,
+                            liveViewEnabled = state.liveViewEnabled,
+                            maxBrightness = maxBrightness,
+                            hud = hud,
+                            onToggleMaxBrightness = onToggleMaxBrightness,
+                            onToggleLiveView = { onToggleLiveView(!state.liveViewEnabled) },
+                            onOpenSettings = { showSettingsDialog = true },
+                            onShowLog = { showLogDialog = true },
+                            onDisconnect = { showDisconnectConfirm = true }
+                        )
+                    }
+
+                    // Landscape Middle Zone: open Live View center with strictly bounded side rails
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) {
+                        // Left Rail: Monitor or Photo Review tools (vertically scrollable if compact height)
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterStart)
+                                .verticalScroll(rememberScrollState())
                         ) {
                             if (activePhoto == null) {
                                 MonitorToolsPill(
@@ -1506,42 +1541,126 @@ private fun ConnectedTetherView(
                                     onReturnToLive = returnToLiveAction
                                 )
                             }
+                        }
 
-                            SystemActionsPill(
-                                vertical = true,
-                                liveViewEnabled = state.liveViewEnabled,
-                                maxBrightness = maxBrightness,
-                                hud = hud,
-                                onToggleMaxBrightness = onToggleMaxBrightness,
-                                onToggleLiveView = { onToggleLiveView(!state.liveViewEnabled) },
-                                onOpenSettings = { showSettingsDialog = true },
-                                onShowLog = { showLogDialog = true },
-                                onDisconnect = { showDisconnectConfirm = true }
-                            )
+                        // Bottom-Left of Middle Zone (offset past left rail): Audio VU + Scope + Sim pills
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(start = 52.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (cinemaConfig.showAudioMeter) {
+                                AudioMeterPill(reading = audioReading)
+                            }
+                            if (activePhoto == null && effectiveScopeMode != ScopeMode.NONE) {
+                                lvAnalysis?.let {
+                                    ScopeOverlayCard(
+                                        scopeMode = effectiveScopeMode,
+                                        analysis = it,
+                                        onCycleScope = {
+                                            val next = effectiveScopeMode.next()
+                                            cinemaConfig = cinemaConfig.copy(scopeMode = next)
+                                            showHistogram = next == ScopeMode.HISTOGRAM
+                                        }
+                                    )
+                                }
+                            }
+                            if (state.isSimulated) {
+                                SimulatedShotPills(hud = hud, onSimulatedShot = onSimulatedShot)
+                            }
+                        }
+
+                        // Right Rail: Gallery strip
+                        if (state.photos.isNotEmpty()) {
+                            Surface(
+                                color = hud.bg,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .width(66.dp)
+                                    .border(1.dp, hud.border, RoundedCornerShape(14.dp))
+                            ) {
+                                LazyColumn(
+                                    contentPadding = PaddingValues(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    item(key = "star_filter") {
+                                        StarFilterChip(
+                                            active = filterStarredOnly,
+                                            hud = hud,
+                                            onClick = { filterStarredOnly = !filterStarredOnly }
+                                        )
+                                    }
+                                    items(visiblePhotos, key = { it.baseName }) { photo ->
+                                        GalleryThumbnail(
+                                            photo = photo,
+                                            selected = selectedPhotoBaseName == photo.baseName,
+                                            sizeDp = 50,
+                                            onClick = {
+                                                selectedPhotoBaseName = photo.baseName
+                                                isAutoReview = false
+                                                zoomScale = 1f
+                                                panOffset = Offset.Zero
+                                            }
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    // Landscape Bottom-Center: subtle EXIF badge when viewing a photo, or Remote Control Dock on Live View
+                    // Landscape Bottom Bar: full-width Exposure & Trigger Dock or Photo EXIF badge
                     if (activePhoto != null && !isCompareMode) {
-                        PhotoExifBadge(
-                            photo = activePhoto,
-                            scale = zoomScale,
-                            hud = hud,
-                            modifier = Modifier.align(Alignment.BottomCenter)
-                        )
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            PhotoExifBadge(
+                                photo = activePhoto,
+                                scale = zoomScale,
+                                hud = hud
+                            )
+                        }
                     } else if (activePhoto == null) {
                         CameraRemoteControlDock(
                             cameraState = state.cameraState,
                             touchFocusMode = touchFocusMode,
                             onToggleTouchFocus = { touchFocusMode = !touchFocusMode },
-                            onSendCommand = { TetherSessionStore.sendCameraCommand(it) },
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(horizontal = 82.dp)
+                            onSendCommand = { TetherSessionStore.sendCameraCommand(it) }
+                        )
+                    }
+                } else {
+                    // Portrait Top Stack
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TopStatusPill(
+                            model = state.discovery.deviceInfo.model,
+                            liveViewEnabled = state.liveViewEnabled,
+                            showTelemetry = activePhoto == null,
+                            fps = state.liveViewFps,
+                            latencyMs = state.liveViewLatencyMs,
+                            zoomFactor = if (activePhoto == null) lvZoomScale else zoomScale,
+                            guideLabel = if (activePhoto == null) frameGuide.label else "",
+                            hud = hud
+                        )
+                        SystemActionsPill(
+                            vertical = false,
+                            liveViewEnabled = state.liveViewEnabled,
+                            maxBrightness = maxBrightness,
+                            hud = hud,
+                            onToggleMaxBrightness = onToggleMaxBrightness,
+                            onToggleLiveView = { onToggleLiveView(!state.liveViewEnabled) },
+                            onOpenSettings = { showSettingsDialog = true },
+                            onShowLog = { showLogDialog = true },
+                            onDisconnect = { showDisconnectConfirm = true }
                         )
                     }
 
-                    // Landscape Top-Center: Unified Camera Telemetry + Cinema/LUT trigger
                     CameraTelemetryPill(
                         cameraState = state.cameraState,
                         shutterAngleLabel = if (cinemaConfig.showShutterAngle) {
@@ -1549,173 +1668,89 @@ private fun ConnectedTetherView(
                         } else null,
                         activeLutLabel = cinemaConfig.activeLut?.name,
                         anamorphicLabel = if (cinemaConfig.anamorphicRatio > 1.01f) "${cinemaConfig.anamorphicRatio}×" else null,
-                        onOpenCinemaTools = { showCinemaToolsDialog = true },
-                        modifier = Modifier.align(Alignment.TopCenter)
+                        onOpenCinemaTools = { showCinemaToolsDialog = true }
                     )
 
-                    // Landscape Bottom-Left: Audio VU Meter + Scope (live) + Simulator pills
-                    Column(
-                        modifier = Modifier.align(Alignment.BottomStart),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (cinemaConfig.showAudioMeter) {
-                            AudioMeterPill(reading = audioReading)
-                        }
-                        if (activePhoto == null && effectiveScopeMode != ScopeMode.NONE) {
-                            lvAnalysis?.let {
-                                ScopeOverlayCard(
-                                    scopeMode = effectiveScopeMode,
-                                    analysis = it,
-                                    onCycleScope = {
-                                        val next = effectiveScopeMode.next()
-                                        cinemaConfig = cinemaConfig.copy(scopeMode = next)
-                                        showHistogram = next == ScopeMode.HISTOGRAM
-                                    }
-                                )
-                            }
-                        }
-                        if (state.isSimulated) {
-                            SimulatedShotPills(hud = hud, onSimulatedShot = onSimulatedShot)
-                        }
+                    if (activePhoto == null) {
+                        MonitorToolsPill(
+                            vertical = false,
+                            showGrid = showGrid,
+                            frameGuide = frameGuide,
+                            showHistogram = showHistogram,
+                            showZebra = showZebra,
+                            showFalseColor = showFalseColor,
+                            showPeaking = showPeaking,
+                            showMonochrome = showMonochrome,
+                            mirrorLiveView = mirrorLiveView,
+                            showGhost = showGhost,
+                            hasGhostPhoto = state.photos.isNotEmpty(),
+                            hud = hud,
+                            onToggleGrid = { showGrid = !showGrid },
+                            onCycleFrameGuide = { frameGuide = frameGuide.next() },
+                            onToggleHistogram = { showHistogram = !showHistogram },
+                            onToggleZebra = { showZebra = !showZebra },
+                            onToggleFalseColor = { showFalseColor = !showFalseColor },
+                            onTogglePeaking = { showPeaking = !showPeaking },
+                            onToggleMonochrome = { showMonochrome = !showMonochrome },
+                            onToggleMirror = { mirrorLiveView = !mirrorLiveView },
+                            onToggleGhost = { showGhost = !showGhost }
+                        )
+                    } else {
+                        PhotoReviewControlsPill(
+                            vertical = false,
+                            isStarred = activePhoto.isStarred,
+                            isCompareMode = isCompareMode,
+                            canCompare = state.photos.size >= 2,
+                            isFillMode = photoContentScale == ContentScale.Crop,
+                            is100Zoom = zoomScale > 1.05f,
+                            canSharePhoto = activePhoto.primaryUri != null,
+                            hud = hud,
+                            onToggleStar = { onTogglePhotoStar(activePhoto.baseName) },
+                            onToggleCompare = {
+                                isCompareMode = !isCompareMode
+                                zoomScale = 1f
+                                panOffset = Offset.Zero
+                            },
+                            onToggleFitFill = toggleFitFillAction,
+                            onToggle100Zoom = toggle100ZoomAction,
+                            onSharePhoto = { activePhoto.primaryUri?.let(onSharePhotoClick) },
+                            onReturnToLive = returnToLiveAction
+                        )
                     }
 
-                    // Landscape Right Edge: ONLY Gallery rail (+ Star filter)
-                    if (state.photos.isNotEmpty()) {
-                        Surface(
-                            color = hud.bg,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .align(Alignment.CenterEnd)
-                                .width(70.dp)
-                                .border(1.dp, hud.border, RoundedCornerShape(14.dp))
+                    // Portrait Middle Zone: open Live View viewport
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.align(Alignment.BottomStart),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            LazyColumn(
-                                contentPadding = PaddingValues(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                item(key = "star_filter") {
-                                    StarFilterChip(
-                                        active = filterStarredOnly,
-                                        hud = hud,
-                                        onClick = { filterStarredOnly = !filterStarredOnly }
-                                    )
-                                }
-                                items(visiblePhotos, key = { it.baseName }) { photo ->
-                                    GalleryThumbnail(
-                                        photo = photo,
-                                        selected = selectedPhotoBaseName == photo.baseName,
-                                        sizeDp = 54,
-                                        onClick = {
-                                            selectedPhotoBaseName = photo.baseName
-                                            isAutoReview = false
-                                            zoomScale = 1f
-                                            panOffset = Offset.Zero
+                            if (cinemaConfig.showAudioMeter) {
+                                AudioMeterPill(reading = audioReading)
+                            }
+                            if (activePhoto == null && effectiveScopeMode != ScopeMode.NONE) {
+                                lvAnalysis?.let {
+                                    ScopeOverlayCard(
+                                        scopeMode = effectiveScopeMode,
+                                        analysis = it,
+                                        onCycleScope = {
+                                            val next = effectiveScopeMode.next()
+                                            cinemaConfig = cinemaConfig.copy(scopeMode = next)
+                                            showHistogram = next == ScopeMode.HISTOGRAM
                                         }
                                     )
                                 }
                             }
                         }
                     }
-                } else {
-                    // Portrait Top Stack: never overlaps!
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TopStatusPill(
-                                model = state.discovery.deviceInfo.model,
-                                liveViewEnabled = state.liveViewEnabled,
-                                showTelemetry = activePhoto == null,
-                                fps = state.liveViewFps,
-                                latencyMs = state.liveViewLatencyMs,
-                                zoomFactor = if (activePhoto == null) lvZoomScale else zoomScale,
-                                guideLabel = if (activePhoto == null) frameGuide.label else "",
-                                hud = hud
-                            )
-                            SystemActionsPill(
-                                vertical = false,
-                                liveViewEnabled = state.liveViewEnabled,
-                                maxBrightness = maxBrightness,
-                                hud = hud,
-                                onToggleMaxBrightness = onToggleMaxBrightness,
-                                onToggleLiveView = { onToggleLiveView(!state.liveViewEnabled) },
-                                onOpenSettings = { showSettingsDialog = true },
-                                onShowLog = { showLogDialog = true },
-                                onDisconnect = { showDisconnectConfirm = true }
-                            )
-                        }
-
-                        CameraTelemetryPill(
-                            cameraState = state.cameraState,
-                            shutterAngleLabel = if (cinemaConfig.showShutterAngle) {
-                                computeShutterAngleLabel(state.cameraState.shutter?.currentLabel, cinemaConfig.projectFps)
-                            } else null,
-                            activeLutLabel = cinemaConfig.activeLut?.name,
-                            anamorphicLabel = if (cinemaConfig.anamorphicRatio > 1.01f) "${cinemaConfig.anamorphicRatio}×" else null,
-                            onOpenCinemaTools = { showCinemaToolsDialog = true },
-                            modifier = Modifier.align(Alignment.Start)
-                        )
-
-                        if (activePhoto == null) {
-                            MonitorToolsPill(
-                                vertical = false,
-                                showGrid = showGrid,
-                                frameGuide = frameGuide,
-                                showHistogram = showHistogram,
-                                showZebra = showZebra,
-                                showFalseColor = showFalseColor,
-                                showPeaking = showPeaking,
-                                showMonochrome = showMonochrome,
-                                mirrorLiveView = mirrorLiveView,
-                                showGhost = showGhost,
-                                hasGhostPhoto = state.photos.isNotEmpty(),
-                                hud = hud,
-                                onToggleGrid = { showGrid = !showGrid },
-                                onCycleFrameGuide = { frameGuide = frameGuide.next() },
-                                onToggleHistogram = { showHistogram = !showHistogram },
-                                onToggleZebra = { showZebra = !showZebra },
-                                onToggleFalseColor = { showFalseColor = !showFalseColor },
-                                onTogglePeaking = { showPeaking = !showPeaking },
-                                onToggleMonochrome = { showMonochrome = !showMonochrome },
-                                onToggleMirror = { mirrorLiveView = !mirrorLiveView },
-                                onToggleGhost = { showGhost = !showGhost }
-                            )
-                        } else {
-                            PhotoReviewControlsPill(
-                                vertical = false,
-                                isStarred = activePhoto.isStarred,
-                                isCompareMode = isCompareMode,
-                                canCompare = state.photos.size >= 2,
-                                isFillMode = photoContentScale == ContentScale.Crop,
-                                is100Zoom = zoomScale > 1.05f,
-                                canSharePhoto = activePhoto.primaryUri != null,
-                                hud = hud,
-                                onToggleStar = { onTogglePhotoStar(activePhoto.baseName) },
-                                onToggleCompare = {
-                                    isCompareMode = !isCompareMode
-                                    zoomScale = 1f
-                                    panOffset = Offset.Zero
-                                },
-                                onToggleFitFill = toggleFitFillAction,
-                                onToggle100Zoom = toggle100ZoomAction,
-                                onSharePhoto = { activePhoto.primaryUri?.let(onSharePhotoClick) },
-                                onReturnToLive = returnToLiveAction
-                            )
-                        }
-                    }
 
                     // Portrait Bottom Stack
                     Column(
-                        modifier = Modifier.align(Alignment.BottomCenter),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         if (activePhoto != null && !isCompareMode) {
@@ -1723,25 +1758,6 @@ private fun ConnectedTetherView(
                                 photo = activePhoto,
                                 scale = zoomScale,
                                 hud = hud
-                            )
-                        } else if (activePhoto == null && effectiveScopeMode != ScopeMode.NONE) {
-                            lvAnalysis?.let {
-                                ScopeOverlayCard(
-                                    scopeMode = effectiveScopeMode,
-                                    analysis = it,
-                                    onCycleScope = {
-                                        val next = effectiveScopeMode.next()
-                                        cinemaConfig = cinemaConfig.copy(scopeMode = next)
-                                        showHistogram = next == ScopeMode.HISTOGRAM
-                                    },
-                                    modifier = Modifier.align(Alignment.Start)
-                                )
-                            }
-                        }
-                        if (cinemaConfig.showAudioMeter) {
-                            AudioMeterPill(
-                                reading = audioReading,
-                                modifier = Modifier.align(Alignment.Start)
                             )
                         }
                         if (activePhoto == null) {
@@ -1764,8 +1780,8 @@ private fun ConnectedTetherView(
                                     .border(1.dp, hud.border, RoundedCornerShape(14.dp))
                             ) {
                                 LazyRow(
-                                    contentPadding = PaddingValues(8.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    contentPadding = PaddingValues(6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     item(key = "star_filter") {
@@ -1779,7 +1795,7 @@ private fun ConnectedTetherView(
                                         GalleryThumbnail(
                                             photo = photo,
                                             selected = selectedPhotoBaseName == photo.baseName,
-                                            sizeDp = 54,
+                                            sizeDp = 48,
                                             onClick = {
                                                 selectedPhotoBaseName = photo.baseName
                                                 isAutoReview = false

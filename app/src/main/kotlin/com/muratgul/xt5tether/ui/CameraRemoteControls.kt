@@ -266,7 +266,7 @@ fun AfTargetOverlay(
     onDismissTouchFocus: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    if (afX == null && afY == null && !touchFocusMode) return
+    if (afX == null || afY == null) return
     val bracketScale by animateFloatAsState(
         targetValue = if (afLocked) 1.0f else 1.18f,
         animationSpec = tween(durationMillis = 180),
@@ -274,70 +274,29 @@ fun AfTargetOverlay(
     )
 
     Box(modifier = modifier.fillMaxSize()) {
-        if (afX != null && afY != null) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val cx = (afX.coerceIn(0.03f, 0.97f)) * size.width
-                val cy = (afY.coerceIn(0.03f, 0.97f)) * size.height
-                val half = 30.dp.toPx() * bracketScale
-                val arm = 11.dp.toPx()
-                val stroke = 2.2.dp.toPx()
-                val color = if (afLocked) AccentGreen else AccentAmber
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val cx = (afX.coerceIn(0.03f, 0.97f)) * size.width
+            val cy = (afY.coerceIn(0.03f, 0.97f)) * size.height
+            val half = 28.dp.toPx() * bracketScale
+            val arm = 10.dp.toPx()
+            val stroke = 2.2.dp.toPx()
+            val color = if (afLocked) AccentGreen else AccentAmber
 
-                // Corner brackets
-                drawLine(color, Offset(cx - half, cy - half), Offset(cx - half + arm, cy - half), stroke)
-                drawLine(color, Offset(cx - half, cy - half), Offset(cx - half, cy - half + arm), stroke)
+            // Corner brackets
+            drawLine(color, Offset(cx - half, cy - half), Offset(cx - half + arm, cy - half), stroke)
+            drawLine(color, Offset(cx - half, cy - half), Offset(cx - half, cy - half + arm), stroke)
 
-                drawLine(color, Offset(cx + half, cy - half), Offset(cx + half - arm, cy - half), stroke)
-                drawLine(color, Offset(cx + half, cy - half), Offset(cx + half, cy - half + arm), stroke)
+            drawLine(color, Offset(cx + half, cy - half), Offset(cx + half - arm, cy - half), stroke)
+            drawLine(color, Offset(cx + half, cy - half), Offset(cx + half, cy - half + arm), stroke)
 
-                drawLine(color, Offset(cx - half, cy + half), Offset(cx - half + arm, cy + half), stroke)
-                drawLine(color, Offset(cx - half, cy + half), Offset(cx - half, cy + half - arm), stroke)
+            drawLine(color, Offset(cx - half, cy + half), Offset(cx - half + arm, cy + half), stroke)
+            drawLine(color, Offset(cx - half, cy + half), Offset(cx - half, cy + half - arm), stroke)
 
-                drawLine(color, Offset(cx + half, cy + half), Offset(cx + half - arm, cy + half), stroke)
-                drawLine(color, Offset(cx + half, cy + half), Offset(cx + half, cy + half - arm), stroke)
+            drawLine(color, Offset(cx + half, cy + half), Offset(cx + half - arm, cy + half), stroke)
+            drawLine(color, Offset(cx + half, cy + half), Offset(cx + half, cy + half - arm), stroke)
 
-                // Crisp center reticle dot
-                drawCircle(color = color, radius = 2.5.dp.toPx(), center = Offset(cx, cy))
-            }
-        }
-        if (touchFocusMode) {
-            Surface(
-                color = GlassBg,
-                shape = RoundedCornerShape(999.dp),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 56.dp)
-                    .border(1.dp, AccentCyanSoft.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
-            ) {
-                Row(
-                    modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "AF Dokunma Açık — Netlemek için dokunun",
-                        color = Color(0xFFE0F2FE),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Surface(
-                        color = Color(0x33FFFFFF),
-                        shape = CircleShape,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clickable { onDismissTouchFocus() }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Kapat",
-                                tint = Color.White,
-                                modifier = Modifier.size(12.dp)
-                            )
-                        }
-                    }
-                }
-            }
+            // Crisp center reticle dot
+            drawCircle(color = color, radius = 2.5.dp.toPx(), center = Offset(cx, cy))
         }
     }
 }
