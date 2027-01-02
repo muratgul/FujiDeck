@@ -78,8 +78,6 @@ class FujiSession(private val ptp: PtpClient) {
         usbDeviceName: String,
         timestampIso: String
     ): FujiDiscoveryResult {
-        // PIMA 15740: GetDeviceInfo is valid before OpenSession and wakes Fujifilm's PTP state machine.
-        runCatching { ptp.getDeviceInfo() }
         ptp.openSession()
         val info = ptp.getDeviceInfo()
         val storages = runCatching { ptp.getStorageIds() }.getOrElse { emptyList() }

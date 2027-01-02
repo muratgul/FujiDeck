@@ -270,7 +270,6 @@ class TetherForegroundService : Service() {
                 try {
                     val currentDevice = UsbDeviceFinder.findFujifilmDevice(usbManager) ?: device
                     val transport = AndroidUsbPtpTransport.open(usbManager, currentDevice)
-                    reconnectAttempt = 0
                     runTetherSession(
                         ptpClient = PtpSession(transport),
                         closeTransport = { transport.close() },
@@ -281,6 +280,7 @@ class TetherForegroundService : Service() {
                         isSimulated = false,
                         isWifi = false
                     )
+                    reconnectAttempt = 0
                     break
                 } catch (e: CancellationException) {
                     throw e

@@ -57,27 +57,29 @@ class PtpSession(
 
     override suspend fun openSession(): PtpResponse {
         var lastResp: PtpResponse? = null
-        var sid = sessionId
-        repeat(4) { attempt ->
-            val resp = transactRaw(PtpConstants.OP_OPEN_SESSION, listOf(sid))
-            if (resp.isOk) return resp
+        repeat(3) { attempt ->
+            // PIMA 15740 §9.3.2: OpenSession must use TransactionID = 0x00000000 before a session is open.
+            val resp = transactRawWithTxId(PtpConstants.OP_OPEN_SESSION, listOf(sessionId), txId = 0L)
+            if (resp.isOk) {
+                nextTransactionId = 1L
+                return resp
+            }
             lastResp = resp
             when (resp.code) {
                 PtpConstants.RESP_SESSION_ALREADY_OPEN,
                 PtpConstants.RESP_PARAMETER_NOT_SUPPORTED -> {
-                    // Clear any stale session on the camera and try a fresh sessionId.
                     runCatching { transactRaw(PtpConstants.OP_CLOSE_SESSION) }
                     delay(150)
-                    sid++
-                    val retry = transactRaw(PtpConstants.OP_OPEN_SESSION, listOf(sid))
+                    val retry = transactRawWithTxId(PtpConstants.OP_OPEN_SESSION, listOf(sessionId), txId = 0L)
                     if (retry.isOk || retry.code == PtpConstants.RESP_SESSION_ALREADY_OPEN) {
+                        nextTransactionId = 1L
                         return retry
                     }
                     lastResp = retry
                 }
                 PtpConstants.RESP_DEVICE_BUSY,
                 PtpConstants.RESP_FUJI_INVALID_STATE -> {
-                    if (attempt < 3) delay(200L * (attempt + 1))
+                    if (attempt < 2) delay(200L * (attempt + 1))
                 }
                 else -> throw PtpException(resp.code, PtpConstants.OP_OPEN_SESSION)
             }
@@ -219,14 +221,22 @@ class PtpSession(
         params: List<Long>,
         outgoingData: ByteArray?,
         timeoutMs: Int
+    ): PtpResponse = transactRawWithTxId(opCode, params, outgoingData, timeoutMs, txId = null)
+
+    private suspend fun transactRawWithTxId(
+        opCode: Int,
+        params: List<Long> = emptyList(),
+        outgoingData: ByteArray? = null,
+        timeoutMs: Int = 5000,
+        txId: Long? = null
     ): PtpResponse = mutex.withLock {
         try {
-            val txId = allocateTxId()
-            val cmdBytes = PtpPacket.encodeCommand(opCode, txId, params)
+            val effectiveTxId = txId ?: allocateTxId()
+            val cmdBytes = PtpPacket.encodeCommand(opCode, effectiveTxId, params)
             transport.writeBulk(cmdBytes, timeoutMs)
 
             if (outgoingData != null) {
-                val dataBytes = PtpPacket.encodeData(opCode, txId, outgoingData)
+                val dataBytes = PtpPacket.encodeData(opCode, effectiveTxId, outgoingData)
                 transport.writeBulk(dataBytes, timeoutMs)
             }
 
@@ -235,11 +245,11 @@ class PtpSession(
             while (response == null) {
                 val containerBytes = readNextContainer(timeoutMs)
                 val container = PtpPacket.decode(containerBytes)
-                if (container.transactionId != txId) {
+                if (container.transactionId != effectiveTxId) {
                     throw PtpException(
                         PtpConstants.RESP_GENERAL_ERROR,
                         opCode,
-                        "PTP transaction ID uyuşmazlığı: beklenen=$txId, gelen=${container.transactionId}"
+                        "PTP transaction ID uyuşmazlığı: beklenen=$effectiveTxId, gelen=${container.transactionId}"
                     )
                 }
                 when (container.type) {
@@ -258,7 +268,7 @@ class PtpSession(
                         throw PtpException(
                             PtpConstants.RESP_GENERAL_ERROR,
                             opCode,
-                            "Unexpected PTP container type=${container.type} for tx=$txId"
+                            "Unexpected PTP container type=${container.type} for tx=$effectiveTxId"
                         )
                     }
                 }
