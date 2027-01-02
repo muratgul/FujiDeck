@@ -175,14 +175,14 @@ class FujiCameraController(
     }
 
     suspend fun triggerShutter(): Boolean = withHostPriority {
-        if (deviceInfo.supportsProperty(PtpConstants.PROP_RELEASE_GESTURE)) {
+        if (deviceInfo.supportsProperty(PtpConstants.PROP_RELEASE_GESTURE) &&
+            deviceInfo.supportsOperation(PtpConstants.OP_INITIATE_CAPTURE)
+        ) {
             val ok = runCatching {
-                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0001) // S1
-                delay(160)
-                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0002) // S2
-                delay(80)
-                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0000) // Release
+                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0304) // Fuji S1+S2 shutter
+                ptp.initiateCapture(0L, 0L)
             }.isSuccess
+            onDiagLog("triggerShutter(0xD208=0x0304 + InitiateCapture): ok=$ok")
             if (ok) return@withHostPriority true
         }
         if (deviceInfo.supportsOperation(PtpConstants.OP_INITIATE_CAPTURE)) {
@@ -247,26 +247,28 @@ class FujiCameraController(
             onDiagLog("setFocusArea(${PtpConstants.hex16(propCode)}, val=${PtpConstants.hex32(packed)}): ok=$movedArea err=${setRes.exceptionOrNull()?.message}")
         }
 
-        // Trigger S1 half-press autofocus so the lens physically drives and locks at the new AF point.
+        // Trigger S1 half-press autofocus using Fujifilm's 0xD208=0x0200 + InitiateCapture sequence.
         var afTriggered = false
-        if (deviceInfo.supportsProperty(PtpConstants.PROP_RELEASE_GESTURE)) {
+        if (deviceInfo.supportsProperty(PtpConstants.PROP_RELEASE_GESTURE) &&
+            deviceInfo.supportsOperation(PtpConstants.OP_INITIATE_CAPTURE)
+        ) {
             val s1Res = runCatching {
-                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0001)
+                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0200)
+                ptp.initiateCapture(0L, 0L)
                 repeat(4) {
                     delay(100)
                     if (deviceInfo.supportsProperty(PtpConstants.PROP_AF_STATUS)) {
                         val st = runCatching { ptp.getDevicePropValueRaw(PtpConstants.PROP_AF_STATUS) }.getOrNull()
                         val hex = st?.joinToString(" ") { "%02X".format(it) }
                         onDiagLog("AFStatus(0xD209) poll=$hex")
-                        if (st != null && st.isNotEmpty() && (st[0].toInt() and 0xFF) != 0) {
+                        if (st != null && st.isNotEmpty() && (st[0].toInt() and 0xFF) == 0x02) {
                             return@repeat
                         }
                     }
                 }
-                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0000)
             }
             afTriggered = s1Res.isSuccess
-            onDiagLog("S1 ReleaseGesture(0xD208): ok=$afTriggered err=${s1Res.exceptionOrNull()?.message}")
+            onDiagLog("S1 AF(0xD208=0x0200 + 0x100E): ok=$afTriggered err=${s1Res.exceptionOrNull()?.message}")
         }
 
         movedArea || afTriggered

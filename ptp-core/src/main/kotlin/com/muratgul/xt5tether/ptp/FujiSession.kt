@@ -78,16 +78,22 @@ class FujiSession(private val ptp: PtpClient) {
         usbDeviceName: String,
         timestampIso: String
     ): FujiDiscoveryResult {
+        // PIMA 15740: GetDeviceInfo is valid before OpenSession and wakes Fujifilm's PTP state machine.
+        runCatching { ptp.getDeviceInfo() }
         ptp.openSession()
         val info = ptp.getDeviceInfo()
         val storages = runCatching { ptp.getStorageIds() }.getOrElse { emptyList() }
 
         val targetProps = listOf(
             PtpConstants.PROP_PRIORITY_MODE,
+            PtpConstants.PROP_RELEASE_GESTURE,
             PtpConstants.PROP_CURRENT_STATE,
             PtpConstants.PROP_MEDIA_RECORD,
             PtpConstants.PROP_FUJI_FOCUS_POINT,
-            PtpConstants.PROP_FUJI_FOCUS_AREA_EXT,
+            0xD17B,
+            0xD17F,
+            0xD180,
+            0xD181,
             PtpConstants.PROP_FUJI_BATTERY_INFO2
         )
 
@@ -95,7 +101,11 @@ class FujiSession(private val ptp: PtpClient) {
             try {
                 val raw = ptp.getDevicePropValueRaw(code)
                 val hex = raw.joinToString(" ") { "%02X".format(it) }.ifEmpty { "(boş)" }
-                ProbedProperty(code, PtpConstants.propertyName(code), hex, null)
+                val descSummary = runCatching {
+                    val d = ptp.getDevicePropDesc(code)
+                    " [type=${PtpConstants.hex16(d.dataType)} rw=${d.isWritable} cur=${PtpConstants.hex32(d.currentValue)} enum=${d.allowedValues.take(12).joinToString(",") { PtpConstants.hex16(it.toInt()) }}]"
+                }.getOrDefault("")
+                ProbedProperty(code, PtpConstants.propertyName(code), hex + descSummary, null)
             } catch (e: Exception) {
                 ProbedProperty(code, PtpConstants.propertyName(code), null, e.message ?: e::class.simpleName)
             }
