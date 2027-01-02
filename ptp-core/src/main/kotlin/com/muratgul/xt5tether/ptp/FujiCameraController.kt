@@ -46,7 +46,8 @@ data class CameraControlState(
 class FujiCameraController(
     private val ptp: PtpClient,
     private val deviceInfo: DeviceInfo,
-    private val storageIds: List<Long>
+    private val storageIds: List<Long>,
+    private val onDiagLog: (String) -> Unit = {}
 ) {
     private val shutterPropCode: Int = when {
         deviceInfo.supportsProperty(PtpConstants.PROP_FUJI_EXPOSURE_TIME) -> PtpConstants.PROP_FUJI_EXPOSURE_TIME
@@ -81,18 +82,21 @@ class FujiCameraController(
         val supportsPriority = deviceInfo.supportsProperty(PtpConstants.PROP_PRIORITY_MODE)
         var switchedToHost = false
         if (supportsPriority) {
-            switchedToHost = runCatching {
+            val res = runCatching {
                 ptp.setDevicePropValueUint16(PtpConstants.PROP_PRIORITY_MODE, PtpConstants.PRIORITY_HOST)
-            }.isSuccess
+            }
+            switchedToHost = res.isSuccess
+            onDiagLog("PriorityMode->HOST ok=$switchedToHost err=${res.exceptionOrNull()?.message}")
             if (switchedToHost) delay(35)
         }
         return try {
             block()
         } finally {
             if (switchedToHost) {
-                runCatching {
+                val res = runCatching {
                     ptp.setDevicePropValueUint16(PtpConstants.PROP_PRIORITY_MODE, PtpConstants.PRIORITY_CAMERA)
                 }
+                onDiagLog("PriorityMode->CAMERA ok=${res.isSuccess} err=${res.exceptionOrNull()?.message}")
             }
         }
     }
@@ -208,14 +212,29 @@ class FujiCameraController(
     suspend fun touchToFocus(normX: Float, normY: Float): Boolean = withHostPriority {
         val xGrid = (normX.coerceIn(0f, 1f) * 12f).roundToInt().coerceIn(1, 13)
         val yGrid = (normY.coerceIn(0f, 1f) * 8f).roundToInt().coerceIn(1, 9)
+        onDiagLog("touchToFocus(norm=$normX,$normY -> grid=$xGrid,$yGrid) prop=${focusAreaPropCode?.let { PtpConstants.hex16(it) }}")
 
         var movedArea = false
         val propCode = focusAreaPropCode
-        if (propCode != null) {
-            val dataType = cachedFocusAreaDataType ?: runCatching {
-                ptp.getDevicePropDesc(propCode).dataType
-            }.getOrNull()?.also { cachedFocusAreaDataType = it } ?: DevicePropDesc.TYPE_UINT16
-
+        if (propCode == PtpConstants.PROP_FUJI_FOCUS_POINT) {
+            // X-T5 0xD347 (FocusPoint) is a PTP String e.g. "3,-1,17" (size/mode, x, y on AF grid).
+            val curRaw = runCatching { ptp.getDevicePropValueRaw(propCode) }.getOrNull()
+            val curStr = curRaw?.let { DevicePropDesc.decodePtpString(it) }.orEmpty()
+            onDiagLog("FocusPoint(0xD347) current='$curStr'")
+            val parts = curStr.split(',')
+            val prefix = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: "3"
+            val x13 = (normX.coerceIn(0f, 1f) * 12f).roundToInt().coerceIn(1, 13)
+            val y9 = (normY.coerceIn(0f, 1f) * 8f).roundToInt().coerceIn(1, 9)
+            val strVal = "$prefix,$x13,$y9"
+            val payload = DevicePropDesc.encodePtpString(strVal)
+            val setRes = runCatching { ptp.setDevicePropValueRaw(propCode, payload) }
+            movedArea = setRes.isSuccess
+            onDiagLog("setFocusPoint(0xD347, '$strVal'): ok=$movedArea err=${setRes.exceptionOrNull()?.message}")
+        } else if (propCode != null) {
+            val descRes = runCatching { ptp.getDevicePropDesc(propCode) }
+            val desc = descRes.getOrNull()
+            onDiagLog("focusPropDesc(${PtpConstants.hex16(propCode)}): ok=${desc != null} type=${desc?.dataType?.let { PtpConstants.hex16(it) }} err=${descRes.exceptionOrNull()?.message}")
+            val dataType = cachedFocusAreaDataType ?: desc?.dataType?.also { cachedFocusAreaDataType = it } ?: DevicePropDesc.TYPE_UINT16
             val packed = when (dataType) {
                 DevicePropDesc.TYPE_UINT16, DevicePropDesc.TYPE_INT16 ->
                     (((xGrid and 0xFF) shl 8) or (yGrid and 0xFF)).toLong()
@@ -223,37 +242,31 @@ class FujiCameraController(
                     (((xGrid and 0xFFFF) shl 16) or (yGrid and 0xFFFF)).toLong()
             }
             val payload = DevicePropDesc.encodeValue(dataType, packed)
-            movedArea = runCatching {
-                ptp.setDevicePropValueRaw(propCode, payload)
-            }.isSuccess
-            if (!movedArea) {
-                val altPayload = if (dataType == DevicePropDesc.TYPE_UINT16 || dataType == DevicePropDesc.TYPE_INT16) {
-                    DevicePropDesc.encodeValue(DevicePropDesc.TYPE_UINT32, (((xGrid and 0xFFFF) shl 16) or (yGrid and 0xFFFF)).toLong())
-                } else {
-                    DevicePropDesc.encodeValue(DevicePropDesc.TYPE_UINT16, (((xGrid and 0xFF) shl 8) or (yGrid and 0xFF)).toLong())
-                }
-                movedArea = runCatching {
-                    ptp.setDevicePropValueRaw(propCode, altPayload)
-                }.isSuccess
-            }
+            val setRes = runCatching { ptp.setDevicePropValueRaw(propCode, payload) }
+            movedArea = setRes.isSuccess
+            onDiagLog("setFocusArea(${PtpConstants.hex16(propCode)}, val=${PtpConstants.hex32(packed)}): ok=$movedArea err=${setRes.exceptionOrNull()?.message}")
         }
 
         // Trigger S1 half-press autofocus so the lens physically drives and locks at the new AF point.
         var afTriggered = false
         if (deviceInfo.supportsProperty(PtpConstants.PROP_RELEASE_GESTURE)) {
-            afTriggered = runCatching {
+            val s1Res = runCatching {
                 ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0001)
                 repeat(4) {
                     delay(100)
                     if (deviceInfo.supportsProperty(PtpConstants.PROP_AF_STATUS)) {
                         val st = runCatching { ptp.getDevicePropValueRaw(PtpConstants.PROP_AF_STATUS) }.getOrNull()
+                        val hex = st?.joinToString(" ") { "%02X".format(it) }
+                        onDiagLog("AFStatus(0xD209) poll=$hex")
                         if (st != null && st.isNotEmpty() && (st[0].toInt() and 0xFF) != 0) {
                             return@repeat
                         }
                     }
                 }
                 ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0000)
-            }.isSuccess
+            }
+            afTriggered = s1Res.isSuccess
+            onDiagLog("S1 ReleaseGesture(0xD208): ok=$afTriggered err=${s1Res.exceptionOrNull()?.message}")
         }
 
         movedArea || afTriggered
@@ -268,6 +281,15 @@ class FujiCameraController(
     }
 
     private suspend fun readBatteryPercent(): Int? {
+        if (deviceInfo.supportsProperty(PtpConstants.PROP_FUJI_BATTERY_INFO2)) {
+            val raw = runCatching { ptp.getDevicePropValueRaw(PtpConstants.PROP_FUJI_BATTERY_INFO2) }.getOrNull()
+            if (raw != null && raw.isNotEmpty()) {
+                val str = DevicePropDesc.decodePtpString(raw)
+                // Format on X-T5: "60,0,0" -> first number is body battery percent.
+                val pct = str.substringBefore(',').trim().toIntOrNull()
+                if (pct != null) return pct.coerceIn(0, 100)
+            }
+        }
         if (!deviceInfo.supportsProperty(PtpConstants.PROP_BATTERY_LEVEL)) return null
         val raw = runCatching { ptp.getDevicePropValueRaw(PtpConstants.PROP_BATTERY_LEVEL) }.getOrNull() ?: return null
         if (raw.isEmpty()) return null

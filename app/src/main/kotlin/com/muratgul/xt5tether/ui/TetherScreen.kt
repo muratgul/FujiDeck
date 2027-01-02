@@ -1032,7 +1032,7 @@ private fun ConnectedTetherView(
 
     var showHud by remember { mutableStateOf(true) }
     var showGrid by remember { mutableStateOf(false) }
-    var touchFocusMode by remember { mutableStateOf(false) }
+    var touchFocusMode by remember { mutableStateOf(true) }
     var cinemaConfig by remember { mutableStateOf(CinemaMonitorConfig()) }
     var showCinemaToolsDialog by remember { mutableStateOf(false) }
     var showRtmpDialog by remember { mutableStateOf(false) }
@@ -1224,6 +1224,7 @@ private fun ConnectedTetherView(
                 } else {
                     overlayX to overlayY
                 }
+                android.util.Log.d("FujiDiag", "UI dispatchTouchFocus(img=$imgX,$imgY overlay=$overlayX,$overlayY)")
                 TetherSessionStore.sendCameraCommand(
                     CameraRemoteCommand.TouchToFocus(
                         imageNormX = imgX,

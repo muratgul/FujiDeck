@@ -130,6 +130,12 @@ class FujiTetherEngine(
                     e.responseCode == PtpConstants.RESP_PARAMETER_NOT_SUPPORTED
                 ) {
                     lastError = e
+                    if (e.responseCode == PtpConstants.RESP_FUJI_WRITE_REFUSED ||
+                        e.responseCode == PtpConstants.RESP_FUJI_INVALID_STATE
+                    ) {
+                        // Clear any stale open capture left on the camera from a previous session.
+                        runCatching { ptp.terminateOpenCapture(0L) }
+                    }
                     if (attempt < 9) delay(250)
                 } else {
                     throw e

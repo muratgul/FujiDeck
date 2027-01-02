@@ -35,7 +35,6 @@ class AndroidUsbPtpTransport private constructor(
                 data.copyOfRange(offset, offset + chunkLen)
             }
             val written = connection.bulkTransfer(bulkOut, chunk, chunk.size, timeoutMs)
-            Log.d("AndroidUsbPtp", "writeBulk(${chunk.size}) -> $written")
             if (written < 0) {
                 throw IOException("USB bulkTransfer (OUT) failed: $written")
             }
@@ -47,7 +46,6 @@ class AndroidUsbPtpTransport private constructor(
         val reqLen = minOf(maxBytes, 16384)
         val buf = ByteArray(reqLen)
         val read = connection.bulkTransfer(bulkIn, buf, buf.size, timeoutMs)
-        Log.d("AndroidUsbPtp", "readBulk($reqLen, timeout=$timeoutMs) -> $read")
         if (read < 0) {
             throw IOException("USB bulkTransfer (IN) failed: $read")
         }

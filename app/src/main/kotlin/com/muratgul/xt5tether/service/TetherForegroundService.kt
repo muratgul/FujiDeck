@@ -286,12 +286,14 @@ class TetherForegroundService : Service() {
                     throw e
                 } catch (e: Exception) {
                     closeActiveConnection()
+                    android.util.Log.w("FujiDiag", "USB session error (attempt=$reconnectAttempt): ${e::class.simpleName}: ${e.message}", e)
                     val stillAttached = UsbDeviceFinder.findFujifilmDevice(usbManager)
                     val transientError = e is IOException ||
                         e is IllegalStateException ||
                         (e is com.muratgul.xt5tether.ptp.PtpException && (
                             e.responseCode == PtpConstants.RESP_DEVICE_BUSY ||
                                 e.responseCode == PtpConstants.RESP_FUJI_INVALID_STATE ||
+                                e.responseCode == PtpConstants.RESP_FUJI_WRITE_REFUSED ||
                                 e.responseCode == PtpConstants.RESP_SESSION_ALREADY_OPEN ||
                                 e.responseCode == PtpConstants.RESP_INVALID_TRANSACTION_ID ||
                                 e.responseCode == PtpConstants.RESP_PARAMETER_NOT_SUPPORTED ||
@@ -464,7 +466,12 @@ class TetherForegroundService : Service() {
         val notifPrefix = if (isWifi) "Wi-Fi Bağlı" else "Bağlı"
         startForegroundWithStatus("$notifPrefix: ${discovery.deviceInfo.model}", isSimulated = isSimulated)
         TetherSessionStore.liveViewRequested.value = true
-        val controller = FujiCameraController(ptpClient, discovery.deviceInfo, discovery.storageIds)
+        val controller = FujiCameraController(
+            ptp = ptpClient,
+            deviceInfo = discovery.deviceInfo,
+            storageIds = discovery.storageIds,
+            onDiagLog = { msg -> android.util.Log.d("FujiDiag", msg) }
+        )
         var currentCameraState = runCatching { controller.refreshFullState() }.getOrDefault(CameraControlState())
 
         // Drain stale commands from any previous session

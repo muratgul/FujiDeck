@@ -22,6 +22,22 @@ data class DevicePropDesc(
         const val TYPE_UINT16 = 0x0004
         const val TYPE_INT32 = 0x0005
         const val TYPE_UINT32 = 0x0006
+        const val TYPE_STR = 0xFFFF
+
+        fun decodePtpString(bytes: ByteArray): String {
+            if (bytes.isEmpty()) return ""
+            return runCatching { PtpByteReader(bytes).readPtpString() }.getOrDefault("")
+        }
+
+        fun encodePtpString(value: String): ByteArray {
+            if (value.isEmpty()) return byteArrayOf(0)
+            val numChars = value.length + 1
+            val buf = ByteBuffer.allocate(1 + numChars * 2).order(ByteOrder.LITTLE_ENDIAN)
+            buf.put((numChars and 0xFF).toByte())
+            value.forEach { buf.putShort(it.code.toShort()) }
+            buf.putShort(0)
+            return buf.array()
+        }
 
         const val FORM_NONE = 0x00
         const val FORM_RANGE = 0x01

@@ -57,17 +57,19 @@ class PtpSession(
 
     override suspend fun openSession(): PtpResponse {
         var lastResp: PtpResponse? = null
+        var sid = sessionId
         repeat(4) { attempt ->
-            val resp = transactRaw(PtpConstants.OP_OPEN_SESSION, listOf(sessionId))
+            val resp = transactRaw(PtpConstants.OP_OPEN_SESSION, listOf(sid))
             if (resp.isOk) return resp
             lastResp = resp
             when (resp.code) {
                 PtpConstants.RESP_SESSION_ALREADY_OPEN,
                 PtpConstants.RESP_PARAMETER_NOT_SUPPORTED -> {
-                    // A previous run or cold USB attach may leave the camera needing a close/reset before OpenSession.
+                    // Clear any stale session on the camera and try a fresh sessionId.
                     runCatching { transactRaw(PtpConstants.OP_CLOSE_SESSION) }
                     delay(150)
-                    val retry = transactRaw(PtpConstants.OP_OPEN_SESSION, listOf(sessionId))
+                    sid++
+                    val retry = transactRaw(PtpConstants.OP_OPEN_SESSION, listOf(sid))
                     if (retry.isOk || retry.code == PtpConstants.RESP_SESSION_ALREADY_OPEN) {
                         return retry
                     }
