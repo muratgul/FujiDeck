@@ -229,37 +229,57 @@ class TetherForegroundService : Service() {
             activeSessionMode = SessionMode.USB
             TetherSessionStore.update(TetherUiState.Connecting(label))
 
-            try {
-                val transport = AndroidUsbPtpTransport.open(usbManager, device)
-                runTetherSession(
-                    transport = transport,
-                    vendorId = device.vendorId,
-                    productId = device.productId,
-                    deviceName = label,
-                    ifaceSummary = transport.interfaceSummary,
-                    isSimulated = false
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                closeActiveConnection()
-                if (UsbDeviceFinder.findFujifilmDevice(usbManager) == null) {
-                    TetherSessionStore.update(
-                        TetherUiState.Disconnected(
-                            attachedUsbSummary = UsbDeviceFinder.describeAttachedDevices(usbManager),
-                            scanMessage = "Kamera bağlantısı kesildi. Makine kapatılmış veya USB kablosu çıkarılmış olabilir."
-                        )
+            var reconnectAttempt = 0
+            val maxReconnectAttempts = 2
+            while (isActive) {
+                try {
+                    val currentDevice = UsbDeviceFinder.findFujifilmDevice(usbManager) ?: device
+                    val transport = AndroidUsbPtpTransport.open(usbManager, currentDevice)
+                    reconnectAttempt = 0
+                    runTetherSession(
+                        transport = transport,
+                        vendorId = currentDevice.vendorId,
+                        productId = currentDevice.productId,
+                        deviceName = label,
+                        ifaceSummary = transport.interfaceSummary,
+                        isSimulated = false
                     )
-                } else {
-                    TetherSessionStore.update(
-                        TetherUiState.Error(
-                            message = formatUserFriendlyError(e),
-                            detail = e.stackTraceToString()
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    closeActiveConnection()
+                    val stillAttached = UsbDeviceFinder.findFujifilmDevice(usbManager)
+                    val transientIo = e is IOException || e is IllegalStateException
+                    if (transientIo && stillAttached != null && usbManager.hasPermission(stillAttached) && reconnectAttempt < maxReconnectAttempts) {
+                        reconnectAttempt++
+                        activeSessionMode = SessionMode.USB
+                        TetherSessionStore.update(
+                            TetherUiState.Connecting("$label (Yeniden bağlanıyor $reconnectAttempt/$maxReconnectAttempts)")
                         )
-                    )
+                        kotlinx.coroutines.delay(1200L * reconnectAttempt)
+                        continue
+                    }
+
+                    if (stillAttached == null) {
+                        TetherSessionStore.update(
+                            TetherUiState.Disconnected(
+                                attachedUsbSummary = UsbDeviceFinder.describeAttachedDevices(usbManager),
+                                scanMessage = "Kamera bağlantısı kesildi. Makine kapatılmış veya USB kablosu çıkarılmış olabilir."
+                            )
+                        )
+                    } else {
+                        TetherSessionStore.update(
+                            TetherUiState.Error(
+                                message = formatUserFriendlyError(e),
+                                detail = e.stackTraceToString()
+                            )
+                        )
+                    }
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    break
                 }
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
             }
         }
     }

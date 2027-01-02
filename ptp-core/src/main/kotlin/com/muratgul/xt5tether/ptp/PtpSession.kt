@@ -173,73 +173,98 @@ class PtpSession(
         outgoingData: ByteArray?,
         timeoutMs: Int
     ): PtpResponse = mutex.withLock {
-        val txId = allocateTxId()
-        val cmdBytes = PtpPacket.encodeCommand(opCode, txId, params)
-        transport.writeBulk(cmdBytes, timeoutMs)
+        try {
+            val txId = allocateTxId()
+            val cmdBytes = PtpPacket.encodeCommand(opCode, txId, params)
+            transport.writeBulk(cmdBytes, timeoutMs)
 
-        if (outgoingData != null) {
-            val dataBytes = PtpPacket.encodeData(opCode, txId, outgoingData)
-            transport.writeBulk(dataBytes, timeoutMs)
-        }
+            if (outgoingData != null) {
+                val dataBytes = PtpPacket.encodeData(opCode, txId, outgoingData)
+                transport.writeBulk(dataBytes, timeoutMs)
+            }
 
-        var receivedData: ByteArray? = null
-        var response: PtpResponse? = null
-        while (response == null) {
-            val containerBytes = readNextContainer(timeoutMs)
-            val container = PtpPacket.decode(containerBytes)
-            when (container.type) {
-                PtpConstants.CONTAINER_DATA -> {
-                    receivedData = container.payload
-                }
-                PtpConstants.CONTAINER_RESPONSE -> {
-                    response = PtpResponse(
-                        code = container.code,
-                        transactionId = container.transactionId,
-                        params = PtpPacket.decodeUint32Params(container.payload),
-                        data = receivedData
-                    )
-                }
-                else -> {
+            var receivedData: ByteArray? = null
+            var response: PtpResponse? = null
+            while (response == null) {
+                val containerBytes = readNextContainer(timeoutMs)
+                val container = PtpPacket.decode(containerBytes)
+                if (container.transactionId != txId) {
                     throw PtpException(
                         PtpConstants.RESP_GENERAL_ERROR,
                         opCode,
-                        "Unexpected PTP container type=${container.type} for tx=$txId"
+                        "PTP transaction ID uyuşmazlığı: beklenen=$txId, gelen=${container.transactionId}"
                     )
                 }
+                when (container.type) {
+                    PtpConstants.CONTAINER_DATA -> {
+                        receivedData = container.payload
+                    }
+                    PtpConstants.CONTAINER_RESPONSE -> {
+                        response = PtpResponse(
+                            code = container.code,
+                            transactionId = container.transactionId,
+                            params = PtpPacket.decodeUint32Params(container.payload),
+                            data = receivedData
+                        )
+                    }
+                    else -> {
+                        throw PtpException(
+                            PtpConstants.RESP_GENERAL_ERROR,
+                            opCode,
+                            "Unexpected PTP container type=${container.type} for tx=$txId"
+                        )
+                    }
+                }
             }
+            response
+        } catch (t: Throwable) {
+            rxRemainder = ByteArray(0)
+            throw t
         }
-        response
     }
 
     private suspend fun readNextContainer(timeoutMs: Int): ByteArray {
-        val buffer = ByteArrayOutputStream()
+        val headerBuf = ByteArrayOutputStream()
         if (rxRemainder.isNotEmpty()) {
-            buffer.write(rxRemainder)
+            headerBuf.write(rxRemainder)
             rxRemainder = ByteArray(0)
         }
 
-        while (buffer.size() < 4) {
+        while (headerBuf.size() < 4) {
             val chunk = transport.readBulk(65536, timeoutMs)
             if (chunk.isEmpty()) throw IllegalStateException("USB bulk read returned 0 bytes before PTP header")
-            buffer.write(chunk)
+            headerBuf.write(chunk)
         }
 
-        val totalLen = PtpPacket.decodeHeaderLength(buffer.toByteArray())
-        require(totalLen >= PtpConstants.HEADER_SIZE) {
-            "Invalid PTP container length: $totalLen"
+        val initial = headerBuf.toByteArray()
+        val totalLen = PtpPacket.decodeHeaderLength(initial)
+        require(totalLen in PtpConstants.HEADER_SIZE..MAX_CONTAINER_BYTES) {
+            "Invalid PTP container length: $totalLen (max=$MAX_CONTAINER_BYTES)"
         }
 
-        while (buffer.size() < totalLen) {
+        // Single exact-sized allocation avoids ByteArrayOutputStream doubling for large RAF transfers.
+        val out = ByteArray(totalLen)
+        var offset = minOf(initial.size, totalLen)
+        System.arraycopy(initial, 0, out, 0, offset)
+        if (initial.size > totalLen) {
+            rxRemainder = initial.copyOfRange(totalLen, initial.size)
+            return out
+        }
+
+        while (offset < totalLen) {
             val chunk = transport.readBulk(65536, timeoutMs)
-            if (chunk.isEmpty()) throw IllegalStateException("USB bulk read returned 0 bytes mid-container ($totalLen)")
-            buffer.write(chunk)
+            if (chunk.isEmpty()) throw IllegalStateException("USB bulk read returned 0 bytes mid-container ($offset/$totalLen)")
+            val toCopy = minOf(chunk.size, totalLen - offset)
+            System.arraycopy(chunk, 0, out, offset, toCopy)
+            offset += toCopy
+            if (chunk.size > toCopy) {
+                rxRemainder = chunk.copyOfRange(toCopy, chunk.size)
+            }
         }
+        return out
+    }
 
-        val all = buffer.toByteArray()
-        if (all.size > totalLen) {
-            rxRemainder = all.copyOfRange(totalLen, all.size)
-            return all.copyOfRange(0, totalLen)
-        }
-        return all
+    companion object {
+        const val MAX_CONTAINER_BYTES = 160 * 1024 * 1024
     }
 }

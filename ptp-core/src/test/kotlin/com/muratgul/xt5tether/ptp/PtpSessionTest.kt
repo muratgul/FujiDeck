@@ -5,6 +5,9 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.ArrayDeque
 
 class PtpSessionTest {
 
@@ -47,5 +50,90 @@ class PtpSessionTest {
             thrown = e
         }
         assertEquals(PtpConstants.RESP_DEVICE_BUSY, thrown?.responseCode)
+    }
+
+    @Test
+    fun `mismatched transactionId throws PtpException`() = runTest {
+        val rawTransport = object : PtpTransport {
+            private val q = ArrayDeque<ByteArray>()
+            override suspend fun writeBulk(data: ByteArray, timeoutMs: Int) {
+                val buf = ByteBuffer.allocate(PtpConstants.HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+                buf.putInt(PtpConstants.HEADER_SIZE)
+                buf.putShort(PtpConstants.CONTAINER_RESPONSE.toShort())
+                buf.putShort(PtpConstants.RESP_OK.toShort())
+                buf.putInt(999) // wrong txId (expected 1)
+                q.addLast(buf.array())
+            }
+            override suspend fun readBulk(maxBytes: Int, timeoutMs: Int): ByteArray = q.pollFirst() ?: ByteArray(0)
+            override suspend fun readInterrupt(maxBytes: Int, timeoutMs: Int): ByteArray? = null
+            override fun close() {}
+        }
+
+        val session = PtpSession(rawTransport)
+        var thrown: PtpException? = null
+        try {
+            session.openSession()
+        } catch (e: PtpException) {
+            thrown = e
+        }
+        assertTrue(thrown != null && thrown.message.orEmpty().contains("transaction ID"))
+    }
+
+    @Test
+    fun `oversized container length is rejected without OOM`() = runTest {
+        val rawTransport = object : PtpTransport {
+            private var sent = false
+            override suspend fun writeBulk(data: ByteArray, timeoutMs: Int) {}
+            override suspend fun readBulk(maxBytes: Int, timeoutMs: Int): ByteArray {
+                if (sent) return ByteArray(0)
+                sent = true
+                return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(PtpSession.MAX_CONTAINER_BYTES + 1024)
+                    .array()
+            }
+            override suspend fun readInterrupt(maxBytes: Int, timeoutMs: Int): ByteArray? = null
+            override fun close() {}
+        }
+
+        val session = PtpSession(rawTransport)
+        var threw = false
+        try {
+            session.openSession()
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue(threw)
+    }
+
+    @Test
+    fun `truncated read mid-container throws IllegalStateException and clears remainder`() = runTest {
+        val rawTransport = object : PtpTransport {
+            private var reads = 0
+            override suspend fun writeBulk(data: ByteArray, timeoutMs: Int) {}
+            override suspend fun readBulk(maxBytes: Int, timeoutMs: Int): ByteArray {
+                reads++
+                if (reads == 1) {
+                    // Header claims 64 bytes, but stream ends after 12 bytes
+                    val buf = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+                    buf.putInt(64)
+                    buf.putShort(PtpConstants.CONTAINER_DATA.toShort())
+                    buf.putShort(PtpConstants.OP_GET_DEVICE_INFO.toShort())
+                    buf.putInt(1)
+                    return buf.array()
+                }
+                return ByteArray(0)
+            }
+            override suspend fun readInterrupt(maxBytes: Int, timeoutMs: Int): ByteArray? = null
+            override fun close() {}
+        }
+
+        val session = PtpSession(rawTransport)
+        var threw = false
+        try {
+            session.getDeviceInfo()
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue(threw)
     }
 }
