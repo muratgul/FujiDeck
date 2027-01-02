@@ -1,0 +1,95 @@
+package com.muratgul.xt5tether.wifi
+
+import android.content.Context
+import com.muratgul.xt5tether.discovery.DiscoveryLogger
+import com.muratgul.xt5tether.ptp.FujiSession
+import com.muratgul.xt5tether.ptp.PtpConstants
+import com.muratgul.xt5tether.ptp.PtpIpHandshakeResult
+import com.muratgul.xt5tether.ptp.PtpIpSession
+import java.io.File
+import java.time.Instant
+
+data class WifiDiscoveryOutcome(
+    val success: Boolean,
+    val summary: String,
+    val reportText: String,
+    val logFile: File
+)
+
+/**
+ * Phase 1 Wi-Fi PTP/IP discovery runner:
+ * Connects to [host]:[port], records the PTP/IP handshake trace, and runs [FujiSession.discover].
+ * Saves a shareable report even if handshake or PTP discovery fails partway through.
+ */
+object WifiDiscoveryRunner {
+    suspend fun runDiscovery(
+        context: Context,
+        host: String,
+        port: Int
+    ): WifiDiscoveryOutcome {
+        val transport = AndroidPtpIpTransport(context)
+        val session = PtpIpSession(transport)
+        var handshake: PtpIpHandshakeResult? = null
+        val timestamp = Instant.now().toString()
+
+        return try {
+            handshake = session.connectAndInit(host = host, port = port, timeoutMs = 6000)
+            val fuji = FujiSession(session)
+            val discovery = fuji.discover(
+                usbVendorId = PtpConstants.FUJI_VENDOR_ID,
+                usbProductId = PtpConstants.FUJI_XT5_PRODUCT_ID,
+                usbDeviceName = "ptpip://$host:$port",
+                timestampIso = timestamp
+            )
+            runCatching { fuji.close() }
+
+            val report = buildString {
+                appendLine("=== X-T5 Wi-Fi PTP/IP Keşif Raporu ===")
+                appendLine("Zaman: $timestamp")
+                appendLine("Hedef: $host:$port")
+                appendLine("Ağ: ${transport.boundWifiSummary}")
+                appendLine("Kamera Adı (ACK): ${handshake.cameraName.ifBlank { "(boş)" }}")
+                appendLine("Bağlantı No: ${handshake.connectionNumber}")
+                appendLine("Kamera GUID: ${handshake.cameraGuidHex}")
+                appendLine()
+                appendLine("--- PTP/IP El Sıkışma İzi ---")
+                handshake.trace.forEach { appendLine("  $it") }
+                appendLine()
+                appendLine(discovery.formatReport())
+            }
+            val file = DiscoveryLogger.saveLog(context, report)
+            WifiDiscoveryOutcome(
+                success = true,
+                summary = "Wi-Fi keşfi başarılı: ${discovery.deviceInfo.model} (${discovery.deviceInfo.deviceVersion})",
+                reportText = report,
+                logFile = file
+            )
+        } catch (e: Exception) {
+            val report = buildString {
+                appendLine("=== X-T5 Wi-Fi PTP/IP Keşif Raporu (HATA) ===")
+                appendLine("Zaman: $timestamp")
+                appendLine("Hedef: $host:$port")
+                appendLine("Ağ: ${transport.boundWifiSummary}")
+                if (handshake != null) {
+                    appendLine("Kamera Adı (ACK): ${handshake.cameraName}")
+                    appendLine("Bağlantı No: ${handshake.connectionNumber}")
+                    appendLine("--- PTP/IP El Sıkışma İzi ---")
+                    handshake.trace.forEach { appendLine("  $it") }
+                }
+                appendLine()
+                appendLine("Hata: ${e::class.simpleName}: ${e.message}")
+                appendLine()
+                appendLine(e.stackTraceToString())
+            }
+            val file = DiscoveryLogger.saveLog(context, report)
+            WifiDiscoveryOutcome(
+                success = false,
+                summary = "Wi-Fi keşif hatası: ${e.message ?: e::class.simpleName}",
+                reportText = report,
+                logFile = file
+            )
+        } finally {
+            transport.close()
+        }
+    }
+}

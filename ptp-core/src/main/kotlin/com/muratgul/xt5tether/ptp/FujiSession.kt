@@ -71,7 +71,7 @@ data class FujiDiscoveryResult(
  * Fujifilm X-T5 session wrapper.
  * Phase 1 implements discovery (OpenSession, GetDeviceInfo, GetStorageIDs, key property probes).
  */
-class FujiSession(private val ptp: PtpSession) {
+class FujiSession(private val ptp: PtpClient) {
     suspend fun discover(
         usbVendorId: Int,
         usbProductId: Int,

@@ -44,7 +44,7 @@ data class PtpResponse(
 class PtpSession(
     private val transport: PtpTransport,
     private val sessionId: Long = 1L
-) {
+) : PtpClient {
     private val mutex = Mutex()
     private var nextTransactionId: Long = 1L
     private var rxRemainder: ByteArray = ByteArray(0)
@@ -55,7 +55,7 @@ class PtpSession(
         return id
     }
 
-    suspend fun openSession(): PtpResponse {
+    override suspend fun openSession(): PtpResponse {
         val resp = transactRaw(PtpConstants.OP_OPEN_SESSION, listOf(sessionId))
         if (resp.isOk) return resp
         if (resp.code == PtpConstants.RESP_SESSION_ALREADY_OPEN) {
@@ -70,43 +70,43 @@ class PtpSession(
         throw PtpException(resp.code, PtpConstants.OP_OPEN_SESSION)
     }
 
-    suspend fun closeSession() {
+    override suspend fun closeSession() {
         runCatching { transact(PtpConstants.OP_CLOSE_SESSION) }
     }
 
-    suspend fun getDeviceInfo(): DeviceInfo {
+    override suspend fun getDeviceInfo(): DeviceInfo {
         val resp = transact(PtpConstants.OP_GET_DEVICE_INFO)
         val data = resp.data ?: throw PtpException(PtpConstants.RESP_GENERAL_ERROR, PtpConstants.OP_GET_DEVICE_INFO, "Missing DeviceInfo payload")
         return DeviceInfo.parse(data)
     }
 
-    suspend fun getStorageIds(): List<Long> {
+    override suspend fun getStorageIds(): List<Long> {
         val resp = transact(PtpConstants.OP_GET_STORAGE_IDS)
         val data = resp.data ?: return emptyList()
         return PtpByteReader(data).readUint32Array()
     }
 
-    suspend fun getDevicePropValueRaw(propCode: Int): ByteArray {
+    override suspend fun getDevicePropValueRaw(propCode: Int): ByteArray {
         val resp = transact(PtpConstants.OP_GET_DEVICE_PROP_VALUE, listOf(propCode.toLong() and 0xFFFFL))
         return resp.data ?: ByteArray(0)
     }
 
-    suspend fun setDevicePropValueUint16(propCode: Int, value: Int) {
+    override suspend fun setDevicePropValueUint16(propCode: Int, value: Int) {
         val payload = byteArrayOf((value and 0xFF).toByte(), ((value ushr 8) and 0xFF).toByte())
         transact(PtpConstants.OP_SET_DEVICE_PROP_VALUE, listOf(propCode.toLong() and 0xFFFFL), outgoingData = payload)
     }
 
-    suspend fun getObjectHandles(
+    override suspend fun getObjectHandles(
         storageId: Long,
-        objectFormat: Long = 0L,
-        parentHandle: Long = 0L
+        objectFormat: Long,
+        parentHandle: Long
     ): List<Long> {
         val resp = transactWithBusyRetry(PtpConstants.OP_GET_OBJECT_HANDLES, listOf(storageId, objectFormat, parentHandle))
         val data = resp.data ?: return emptyList()
         return PtpByteReader(data).readUint32Array()
     }
 
-    suspend fun getObjectInfo(objectHandle: Long): ObjectInfo {
+    override suspend fun getObjectInfo(objectHandle: Long): ObjectInfo {
         val resp = transactWithBusyRetry(PtpConstants.OP_GET_OBJECT_INFO, listOf(objectHandle))
         val data = resp.data ?: throw PtpException(
             PtpConstants.RESP_GENERAL_ERROR,
@@ -116,30 +116,30 @@ class PtpSession(
         return ObjectInfo.parse(data)
     }
 
-    suspend fun getObject(objectHandle: Long, timeoutMs: Int = 15000): ByteArray {
+    override suspend fun getObject(objectHandle: Long, timeoutMs: Int): ByteArray {
         val resp = transactWithBusyRetry(PtpConstants.OP_GET_OBJECT, listOf(objectHandle), timeoutMs = timeoutMs)
         return resp.data ?: ByteArray(0)
     }
 
-    suspend fun deleteObject(objectHandle: Long) {
+    override suspend fun deleteObject(objectHandle: Long) {
         transactWithBusyRetry(PtpConstants.OP_DELETE_OBJECT, listOf(objectHandle))
     }
 
-    suspend fun initiateOpenCapture(storageId: Long = 0L, objectFormat: Long = 0L): Long {
+    override suspend fun initiateOpenCapture(storageId: Long, objectFormat: Long): Long {
         val resp = transactWithBusyRetry(PtpConstants.OP_INITIATE_OPEN_CAPTURE, listOf(storageId, objectFormat))
         return resp.transactionId
     }
 
-    suspend fun terminateOpenCapture(captureTxId: Long) {
+    override suspend fun terminateOpenCapture(captureTxId: Long) {
         transactWithBusyRetry(PtpConstants.OP_TERMINATE_OPEN_CAPTURE, listOf(captureTxId))
     }
 
-    suspend fun transactWithBusyRetry(
+    override suspend fun transactWithBusyRetry(
         opCode: Int,
-        params: List<Long> = emptyList(),
-        outgoingData: ByteArray? = null,
-        timeoutMs: Int = 5000,
-        maxRetries: Int = 5
+        params: List<Long>,
+        outgoingData: ByteArray?,
+        timeoutMs: Int,
+        maxRetries: Int
     ): PtpResponse {
         var attempt = 0
         while (true) {
@@ -154,11 +154,11 @@ class PtpSession(
         }
     }
 
-    suspend fun transact(
+    override suspend fun transact(
         opCode: Int,
-        params: List<Long> = emptyList(),
-        outgoingData: ByteArray? = null,
-        timeoutMs: Int = 5000
+        params: List<Long>,
+        outgoingData: ByteArray?,
+        timeoutMs: Int
     ): PtpResponse {
         val resp = transactRaw(opCode, params, outgoingData, timeoutMs)
         if (!resp.isOk) {
@@ -167,11 +167,11 @@ class PtpSession(
         return resp
     }
 
-    suspend fun transactRaw(
+    override suspend fun transactRaw(
         opCode: Int,
-        params: List<Long> = emptyList(),
-        outgoingData: ByteArray? = null,
-        timeoutMs: Int = 5000
+        params: List<Long>,
+        outgoingData: ByteArray?,
+        timeoutMs: Int
     ): PtpResponse = mutex.withLock {
         val txId = allocateTxId()
         val cmdBytes = PtpPacket.encodeCommand(opCode, txId, params)

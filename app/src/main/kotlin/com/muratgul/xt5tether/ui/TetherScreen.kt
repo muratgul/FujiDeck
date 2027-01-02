@@ -3,6 +3,8 @@ package com.muratgul.xt5tether.ui
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
+import com.muratgul.xt5tether.wifi.DiscoveredWifiEndpoint
+import com.muratgul.xt5tether.wifi.WifiDiscoveryOutcome
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -63,6 +65,7 @@ import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.WbSunny
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.AlertDialog
@@ -172,6 +175,14 @@ private fun rememberHudPalette(themeMode: AppThemeMode): HudPalette {
     }
 }
 
+data class WifiUiState(
+    val isScanning: Boolean = false,
+    val isDiscovering: Boolean = false,
+    val discoveredEndpoints: List<DiscoveredWifiEndpoint> = emptyList(),
+    val scanNotice: String? = null,
+    val outcome: WifiDiscoveryOutcome? = null
+)
+
 @Composable
 fun TetherScreen(
     state: TetherUiState,
@@ -183,6 +194,9 @@ fun TetherScreen(
     onTogglePhotoStar: (String) -> Unit,
     onConnectClick: () -> Unit,
     onConnectSimulatedClick: () -> Unit,
+    wifiUiState: WifiUiState,
+    onScanWifiClick: () -> Unit,
+    onRunWifiDiscoveryClick: (host: String, port: Int) -> Unit,
     onToggleLiveView: (Boolean) -> Unit,
     onSimulatedShot: (SimCaptureMode) -> Unit,
     onSharePhotoClick: (Uri) -> Unit,
@@ -197,7 +211,11 @@ fun TetherScreen(
             isDebuggable = isDebuggable,
             onSettingsChange = onSettingsChange,
             onConnectClick = onConnectClick,
-            onConnectSimulatedClick = onConnectSimulatedClick
+            onConnectSimulatedClick = onConnectSimulatedClick,
+            wifiUiState = wifiUiState,
+            onScanWifiClick = onScanWifiClick,
+            onRunWifiDiscoveryClick = onRunWifiDiscoveryClick,
+            onShareLogClick = onShareLogClick
         )
 
         is TetherUiState.Connecting -> ConnectingView(deviceName = state.deviceName)
@@ -279,8 +297,15 @@ private fun DisconnectedView(
     isDebuggable: Boolean,
     onSettingsChange: (TetherSettings) -> Unit,
     onConnectClick: () -> Unit,
-    onConnectSimulatedClick: () -> Unit
+    onConnectSimulatedClick: () -> Unit,
+    wifiUiState: WifiUiState,
+    onScanWifiClick: () -> Unit,
+    onRunWifiDiscoveryClick: (host: String, port: Int) -> Unit,
+    onShareLogClick: (File) -> Unit
 ) {
+    var useWifiMode by remember { mutableStateOf(false) }
+    var hostInput by remember(settings.wifiHost) { mutableStateOf(settings.wifiHost) }
+    var portInput by remember(settings.wifiPort) { mutableStateOf(settings.wifiPort.toString()) }
     Scaffold(containerColor = MaterialTheme.colorScheme.background) { innerPadding ->
         Column(
             modifier = Modifier
@@ -328,90 +353,349 @@ private fun DisconnectedView(
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Box(
+                        val usbSelected = !useWifiMode
+                        Surface(
+                            color = if (usbSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                            shape = RoundedCornerShape(9.dp),
                             modifier = Modifier
-                                .size(48.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
-                            contentAlignment = Alignment.Center
+                                .weight(1f)
+                                .clickable { useWifiMode = false }
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Usb,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(26.dp)
+                            Row(
+                                modifier = Modifier.padding(vertical = 9.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Usb,
+                                    contentDescription = null,
+                                    tint = if (usbSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "USB-C",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (usbSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Surface(
+                            color = if (useWifiMode) MaterialTheme.colorScheme.primary else Color.Transparent,
+                            shape = RoundedCornerShape(9.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { useWifiMode = true }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(vertical = 9.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Wifi,
+                                    contentDescription = null,
+                                    tint = if (useWifiMode) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Wi-Fi (Beta)",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (useWifiMode) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    if (!useWifiMode) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Usb,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "USB-C Bağlantısı Bekleniyor",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Kayıt klasörü: ${settings.relativePicturesDir()}",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = settings.sessionName,
+                            onValueChange = { onSettingsChange(settings.copy(sessionName = it)) },
+                            label = { Text("Seans / Proje Klasörü (İsteğe Bağlı)") },
+                            placeholder = { Text("Örn: Stüdyo_Portre") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Button(
+                            onClick = onConnectClick,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(vertical = 13.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("USB Cihazını Tara ve Bağlan", fontWeight = FontWeight.SemiBold)
+                        }
+
+                        if (!scanMessage.isNullOrBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(
+                                        1.dp,
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.4f),
+                                        RoundedCornerShape(10.dp)
+                                    )
+                            ) {
+                                Text(
+                                    text = scanMessage,
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                )
+                            }
+                        }
+
+                        if (isDebuggable) {
+                            OutlinedButton(
+                                onClick = onConnectSimulatedClick,
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(vertical = 12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CameraAlt,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Emülatör Demo (Sahte X-T5)")
+                            }
+                        }
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Wifi,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Wi-Fi PTP/IP Keşfi (Faz 1)",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Önce kameranın Wi-Fi ağına (veya ortak ağa) bağlanın.",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = hostInput,
+                                onValueChange = { hostInput = it },
+                                label = { Text("Kamera IP") },
+                                placeholder = { Text("192.168.0.1") },
+                                singleLine = true,
+                                modifier = Modifier.weight(2f)
+                            )
+                            OutlinedTextField(
+                                value = portInput,
+                                onValueChange = { portInput = it.filter { ch -> ch.isDigit() } },
+                                label = { Text("Port") },
+                                placeholder = { Text("15740") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
                             )
                         }
-                        Column(modifier = Modifier.weight(1f)) {
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onScanWifiClick,
+                                enabled = !wifiUiState.isScanning && !wifiUiState.isDiscovering,
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(vertical = 12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                if (wifiUiState.isScanning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                Text("Ağda Tara")
+                            }
+                            Button(
+                                onClick = {
+                                    val parsedPort = portInput.toIntOrNull()?.takeIf { it in 1..65535 } ?: 15740
+                                    onRunWifiDiscoveryClick(hostInput.trim().ifEmpty { "192.168.0.1" }, parsedPort)
+                                },
+                                enabled = !wifiUiState.isDiscovering,
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(vertical = 12.dp),
+                                modifier = Modifier.weight(1.4f)
+                            ) {
+                                if (wifiUiState.isDiscovering) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                Text("Keşif Testi Başlat", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+
+                        if (!wifiUiState.scanNotice.isNullOrBlank()) {
                             Text(
-                                text = "USB-C Bağlantısı Bekleniyor",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "Kayıt klasörü: ${settings.relativePicturesDir()}",
+                                text = wifiUiState.scanNotice,
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                    }
 
-                    OutlinedTextField(
-                        value = settings.sessionName,
-                        onValueChange = { onSettingsChange(settings.copy(sessionName = it)) },
-                        label = { Text("Seans / Proje Klasörü (İsteğe Bağlı)") },
-                        placeholder = { Text("Örn: Stüdyo_Portre") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Button(
-                        onClick = onConnectClick,
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(vertical = 13.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("USB Cihazını Tara ve Bağlan", fontWeight = FontWeight.SemiBold)
-                    }
-
-                    if (!scanMessage.isNullOrBlank()) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(
-                                    1.dp,
-                                    MaterialTheme.colorScheme.error.copy(alpha = 0.4f),
-                                    RoundedCornerShape(10.dp)
-                                )
-                        ) {
-                            Text(
-                                text = scanMessage,
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                            )
+                        if (wifiUiState.discoveredEndpoints.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                wifiUiState.discoveredEndpoints.forEach { ep ->
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                hostInput = ep.host
+                                                portInput = ep.port.toString()
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "${ep.host}:${ep.port}",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = ep.source,
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    }
 
-                    if (isDebuggable) {
-                        OutlinedButton(
-                            onClick = onConnectSimulatedClick,
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(vertical = 12.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.CameraAlt,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text("Emülatör Demo (Sahte X-T5)")
+                        wifiUiState.outcome?.let { outcome ->
+                            Surface(
+                                color = if (outcome.success) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                                } else {
+                                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(
+                                        1.dp,
+                                        if (outcome.success) {
+                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                                        } else {
+                                            MaterialTheme.colorScheme.error.copy(alpha = 0.4f)
+                                        },
+                                        RoundedCornerShape(12.dp)
+                                    )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = outcome.summary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = outcome.reportText.lines().take(12).joinToString("\n"),
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    OutlinedButton(
+                                        onClick = { onShareLogClick(outcome.logFile) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Share,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Keşif Raporunu Paylaş")
+                                    }
+                                }
+                            }
                         }
                     }
                 }

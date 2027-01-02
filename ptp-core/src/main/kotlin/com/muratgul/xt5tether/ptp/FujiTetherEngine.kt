@@ -13,7 +13,7 @@ import kotlinx.coroutines.delay
  *   confirms full write, size verification, and disk sync.
  */
 class FujiTetherEngine(
-    private val ptp: PtpSession,
+    private val ptp: PtpClient,
     private val onSavePhoto: suspend (handle: Long, info: ObjectInfo, bytes: ByteArray) -> Boolean,
     private val onLiveViewFrame: suspend (jpegBytes: ByteArray, latencyMs: Long) -> Unit,
     private val onStatusLog: (String) -> Unit = {}

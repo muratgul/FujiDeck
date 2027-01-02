@@ -37,6 +37,9 @@ import com.muratgul.xt5tether.service.TetherForegroundService
 import com.muratgul.xt5tether.service.TetherSessionStore
 import com.muratgul.xt5tether.service.TetherUiState
 import com.muratgul.xt5tether.ui.TetherScreen
+import com.muratgul.xt5tether.ui.WifiUiState
+import com.muratgul.xt5tether.wifi.WifiCameraDiscovery
+import com.muratgul.xt5tether.wifi.WifiDiscoveryRunner
 import com.muratgul.xt5tether.ui.theme.Xt5TetherTheme
 import com.muratgul.xt5tether.usb.UsbDeviceFinder
 
@@ -90,6 +93,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             var settings by remember { mutableStateOf(TetherSettingsStore.load(this)) }
             var maxBrightness by remember { mutableStateOf(false) }
+            var wifiUiState by remember { mutableStateOf(WifiUiState()) }
             val uiScope = rememberCoroutineScope()
 
             LaunchedEffect(maxBrightness) {
@@ -126,6 +130,52 @@ class MainActivity : ComponentActivity() {
                     },
                     onConnectClick = { requestConnect() },
                     onConnectSimulatedClick = { startSimulatedService() },
+                    wifiUiState = wifiUiState,
+                    onScanWifiClick = {
+                        if (!wifiUiState.isScanning && !wifiUiState.isDiscovering) {
+                            wifiUiState = wifiUiState.copy(isScanning = true, scanNotice = null)
+                            uiScope.launch {
+                                val found = WifiCameraDiscovery.scanForPtpIpCameras(
+                                    context = this@MainActivity,
+                                    port = settings.wifiPort,
+                                    preferredHost = settings.wifiHost
+                                )
+                                wifiUiState = wifiUiState.copy(
+                                    isScanning = false,
+                                    discoveredEndpoints = found,
+                                    scanNotice = if (found.isEmpty()) {
+                                        "Açık PTP/IP (port ${settings.wifiPort}) kamerası bulunamadı. IP'yi elle girip deneyebilirsiniz."
+                                    } else {
+                                        "${found.size} aday bulundu."
+                                    }
+                                )
+                                if (found.isNotEmpty() && settings.wifiHost != found.first().host) {
+                                    val updated = settings.copy(wifiHost = found.first().host)
+                                    settings = updated
+                                    TetherSettingsStore.save(this@MainActivity, updated)
+                                }
+                            }
+                        }
+                    },
+                    onRunWifiDiscoveryClick = { host, port ->
+                        if (!wifiUiState.isDiscovering) {
+                            val updated = settings.copy(wifiHost = host, wifiPort = port)
+                            settings = updated
+                            TetherSettingsStore.save(this@MainActivity, updated)
+                            wifiUiState = wifiUiState.copy(isDiscovering = true, outcome = null)
+                            uiScope.launch {
+                                val outcome = WifiDiscoveryRunner.runDiscovery(
+                                    context = this@MainActivity,
+                                    host = host,
+                                    port = port
+                                )
+                                wifiUiState = wifiUiState.copy(
+                                    isDiscovering = false,
+                                    outcome = outcome
+                                )
+                            }
+                        }
+                    },
                     onToggleLiveView = { enabled -> TetherSessionStore.setLiveViewEnabled(enabled) },
                     onSimulatedShot = { mode -> TetherSessionStore.triggerSimulatedShot(mode) },
                     onSharePhotoClick = { uri -> sharePhotoUri(uri) },
