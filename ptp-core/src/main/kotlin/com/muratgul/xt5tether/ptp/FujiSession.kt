@@ -85,7 +85,10 @@ class FujiSession(private val ptp: PtpClient) {
         val targetProps = listOf(
             PtpConstants.PROP_PRIORITY_MODE,
             PtpConstants.PROP_CURRENT_STATE,
-            PtpConstants.PROP_MEDIA_RECORD
+            PtpConstants.PROP_MEDIA_RECORD,
+            PtpConstants.PROP_FUJI_FOCUS_POINT,
+            PtpConstants.PROP_FUJI_FOCUS_AREA_EXT,
+            PtpConstants.PROP_FUJI_BATTERY_INFO2
         )
 
         val probed = targetProps.map { code ->

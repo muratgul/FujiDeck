@@ -64,11 +64,38 @@ class FujiCameraController(
     }
 
     private val focusAreaPropCode: Int? = listOf(
-        PtpConstants.PROP_FUJI_FOCUS_AREA,
-        0xD17E
+        PtpConstants.PROP_FUJI_FOCUS_POINT,
+        PtpConstants.PROP_FUJI_FOCUS_AREA_EXT,
+        PtpConstants.PROP_FUJI_FOCUS_AREA
     ).firstOrNull { deviceInfo.supportsProperty(it) }
 
     private var cachedFocusAreaDataType: Int? = null
+
+    /**
+     * Fujifilm X-T5 in USB TETHER SHOOTING AUTO defaults to PriorityMode = 0x0001 (Camera),
+     * which causes the body to ignore/refuse host SetDevicePropValue & AF/Shutter commands.
+     * Temporarily switches 0xD207 to Host (0x0002) for the duration of the command and always
+     * restores Camera (0x0001) so physical camera buttons and dials keep working.
+     */
+    private suspend inline fun <T> withHostPriority(block: () -> T): T {
+        val supportsPriority = deviceInfo.supportsProperty(PtpConstants.PROP_PRIORITY_MODE)
+        var switchedToHost = false
+        if (supportsPriority) {
+            switchedToHost = runCatching {
+                ptp.setDevicePropValueUint16(PtpConstants.PROP_PRIORITY_MODE, PtpConstants.PRIORITY_HOST)
+            }.isSuccess
+            if (switchedToHost) delay(35)
+        }
+        return try {
+            block()
+        } finally {
+            if (switchedToHost) {
+                runCatching {
+                    ptp.setDevicePropValueUint16(PtpConstants.PROP_PRIORITY_MODE, PtpConstants.PRIORITY_CAMERA)
+                }
+            }
+        }
+    }
     private val cardStorageId: Long? = storageIds.firstOrNull {
         it != PtpConstants.FUJI_STILL_STORE && it != PtpConstants.FUJI_LIVE_STORE
     } ?: storageIds.firstOrNull()
@@ -136,28 +163,38 @@ class FujiCameraController(
 
     suspend fun setProperty(prop: CameraPropState, value: Long): Boolean {
         val payload = DevicePropDesc.encodeValue(prop.dataType, value)
-        return runCatching {
-            ptp.setDevicePropValueRaw(prop.propCode, payload)
-        }.isSuccess
-    }
-
-    suspend fun triggerShutter(): Boolean {
-        if (deviceInfo.supportsOperation(PtpConstants.OP_INITIATE_CAPTURE)) {
-            if (runCatching { ptp.initiateCapture(0L, 0L) }.isSuccess) return true
+        return withHostPriority {
+            runCatching {
+                ptp.setDevicePropValueRaw(prop.propCode, payload)
+            }.isSuccess
         }
-        return runCatching {
-            ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0002)
-        }.isSuccess
     }
 
-    suspend fun toggleVideoRecording(currentlyRecording: Boolean): Boolean {
+    suspend fun triggerShutter(): Boolean = withHostPriority {
+        if (deviceInfo.supportsProperty(PtpConstants.PROP_RELEASE_GESTURE)) {
+            val ok = runCatching {
+                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0001) // S1
+                delay(160)
+                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0002) // S2
+                delay(80)
+                ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0000) // Release
+            }.isSuccess
+            if (ok) return@withHostPriority true
+        }
+        if (deviceInfo.supportsOperation(PtpConstants.OP_INITIATE_CAPTURE)) {
+            if (runCatching { ptp.initiateCapture(0L, 0L) }.isSuccess) return@withHostPriority true
+        }
+        false
+    }
+
+    suspend fun toggleVideoRecording(currentlyRecording: Boolean): Boolean = withHostPriority {
         val targetVal = if (currentlyRecording) 0x0000 else 0x0001
         if (deviceInfo.supportsProperty(PtpConstants.PROP_FUJI_MOVIE_RECORD)) {
             if (runCatching { ptp.setDevicePropValueUint16(PtpConstants.PROP_FUJI_MOVIE_RECORD, targetVal) }.isSuccess) {
-                return true
+                return@withHostPriority true
             }
         }
-        return runCatching {
+        runCatching {
             val gesture = if (currentlyRecording) 0x0000 else 0x0004
             ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, gesture)
         }.isSuccess
@@ -165,9 +202,10 @@ class FujiCameraController(
 
     /**
      * Maps normalized Live View coordinates (0f..1f) to a Fujifilm AF grid coordinate,
-     * writes the focus area using the camera's exact property dataType, and triggers S1 half-press AF.
+     * writes the focus point (0xD347 / 0xD17E / 0xD17C) under temporary Host Priority (0xD207=2),
+     * and triggers S1 half-press AF (0xD208=1 -> poll 0xD209 -> 0xD208=0).
      */
-    suspend fun touchToFocus(normX: Float, normY: Float): Boolean {
+    suspend fun touchToFocus(normX: Float, normY: Float): Boolean = withHostPriority {
         val xGrid = (normX.coerceIn(0f, 1f) * 12f).roundToInt().coerceIn(1, 13)
         val yGrid = (normY.coerceIn(0f, 1f) * 8f).roundToInt().coerceIn(1, 9)
 
@@ -176,7 +214,7 @@ class FujiCameraController(
         if (propCode != null) {
             val dataType = cachedFocusAreaDataType ?: runCatching {
                 ptp.getDevicePropDesc(propCode).dataType
-            }.getOrNull()?.also { cachedFocusAreaDataType = it } ?: DevicePropDesc.TYPE_UINT32
+            }.getOrNull()?.also { cachedFocusAreaDataType = it } ?: DevicePropDesc.TYPE_UINT16
 
             val packed = when (dataType) {
                 DevicePropDesc.TYPE_UINT16, DevicePropDesc.TYPE_INT16 ->
@@ -188,11 +226,14 @@ class FujiCameraController(
             movedArea = runCatching {
                 ptp.setDevicePropValueRaw(propCode, payload)
             }.isSuccess
-            if (!movedArea && dataType != DevicePropDesc.TYPE_UINT16) {
-                // Fallback to uint16 packing for bodies that expect 2-byte focus area
-                val altPacked = ((xGrid and 0xFF) shl 8) or (yGrid and 0xFF)
+            if (!movedArea) {
+                val altPayload = if (dataType == DevicePropDesc.TYPE_UINT16 || dataType == DevicePropDesc.TYPE_INT16) {
+                    DevicePropDesc.encodeValue(DevicePropDesc.TYPE_UINT32, (((xGrid and 0xFFFF) shl 16) or (yGrid and 0xFFFF)).toLong())
+                } else {
+                    DevicePropDesc.encodeValue(DevicePropDesc.TYPE_UINT16, (((xGrid and 0xFF) shl 8) or (yGrid and 0xFF)).toLong())
+                }
                 movedArea = runCatching {
-                    ptp.setDevicePropValueUint16(propCode, altPacked)
+                    ptp.setDevicePropValueRaw(propCode, altPayload)
                 }.isSuccess
             }
         }
@@ -202,18 +243,26 @@ class FujiCameraController(
         if (deviceInfo.supportsProperty(PtpConstants.PROP_RELEASE_GESTURE)) {
             afTriggered = runCatching {
                 ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0001)
-                delay(280)
+                repeat(4) {
+                    delay(100)
+                    if (deviceInfo.supportsProperty(PtpConstants.PROP_AF_STATUS)) {
+                        val st = runCatching { ptp.getDevicePropValueRaw(PtpConstants.PROP_AF_STATUS) }.getOrNull()
+                        if (st != null && st.isNotEmpty() && (st[0].toInt() and 0xFF) != 0) {
+                            return@repeat
+                        }
+                    }
+                }
                 ptp.setDevicePropValueUint16(PtpConstants.PROP_RELEASE_GESTURE, 0x0000)
             }.isSuccess
         }
 
-        return movedArea || afTriggered
+        movedArea || afTriggered
     }
 
-    suspend fun setFaceEyeAf(enabled: Boolean): Boolean {
-        if (!deviceInfo.supportsProperty(PtpConstants.PROP_FUJI_FACE_EYE_AF)) return false
+    suspend fun setFaceEyeAf(enabled: Boolean): Boolean = withHostPriority {
+        if (!deviceInfo.supportsProperty(PtpConstants.PROP_FUJI_FACE_EYE_AF)) return@withHostPriority false
         val value = if (enabled) 0x0001 else 0x0000
-        return runCatching {
+        runCatching {
             ptp.setDevicePropValueUint16(PtpConstants.PROP_FUJI_FACE_EYE_AF, value)
         }.isSuccess
     }

@@ -88,6 +88,9 @@ object PtpConstants {
     const val PROP_FUJI_EXPOSURE_BIAS = 0x5015
     const val PROP_FUJI_FACE_EYE_AF = 0xD112
     const val PROP_FUJI_FOCUS_AREA = 0xD17C
+    const val PROP_FUJI_FOCUS_AREA_EXT = 0xD17E
+    const val PROP_FUJI_FOCUS_POINT = 0xD347
+    const val PROP_FUJI_BATTERY_INFO2 = 0xD36B
     const val PROP_PRIORITY_MODE = 0xD207
     const val PRIORITY_CAMERA = 0x0001
     const val PRIORITY_HOST = 0x0002
@@ -165,6 +168,9 @@ object PtpConstants {
         PROP_FUJI_ISO -> "FujiISO"
         PROP_FUJI_FACE_EYE_AF -> "FaceEyeAF"
         PROP_FUJI_FOCUS_AREA -> "FocusArea"
+        PROP_FUJI_FOCUS_AREA_EXT -> "FocusAreaExt"
+        PROP_FUJI_FOCUS_POINT -> "FocusPoint"
+        PROP_FUJI_BATTERY_INFO2 -> "BatteryInfo2"
         PROP_PRIORITY_MODE -> "PriorityMode"
         PROP_RELEASE_GESTURE -> "ReleaseGesture"
         PROP_AF_STATUS -> "AFStatus"
