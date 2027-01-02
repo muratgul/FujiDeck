@@ -1224,7 +1224,7 @@ private fun ConnectedTetherView(
                 } else {
                     overlayX to overlayY
                 }
-                android.util.Log.d("FujiDiag", "UI dispatchTouchFocus(img=$imgX,$imgY overlay=$overlayX,$overlayY)")
+                android.util.Log.i("FujiDiag", "UI dispatchTouchFocus(img=$imgX,$imgY overlay=$overlayX,$overlayY)")
                 TetherSessionStore.sendCameraCommand(
                     CameraRemoteCommand.TouchToFocus(
                         imageNormX = imgX,

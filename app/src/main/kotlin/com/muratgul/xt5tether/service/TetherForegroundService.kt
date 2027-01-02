@@ -470,7 +470,7 @@ class TetherForegroundService : Service() {
             ptp = ptpClient,
             deviceInfo = discovery.deviceInfo,
             storageIds = discovery.storageIds,
-            onDiagLog = { msg -> android.util.Log.d("FujiDiag", msg) }
+            onDiagLog = { msg -> android.util.Log.i("FujiDiag", msg) }
         )
         var currentCameraState = runCatching { controller.refreshFullState() }.getOrDefault(CameraControlState())
 

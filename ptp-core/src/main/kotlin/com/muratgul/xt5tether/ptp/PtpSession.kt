@@ -277,9 +277,19 @@ class PtpSession(
             rxRemainder = ByteArray(0)
         }
 
+        var emptyReads = 0
         while (headerBuf.size() < 4) {
             val chunk = transport.readBulk(65536, timeoutMs)
-            if (chunk.isEmpty()) throw IllegalStateException("USB bulk read returned 0 bytes before PTP header")
+            if (chunk.isEmpty()) {
+                // USB 2.0 Bulk endpoints send a 0-byte Zero-Length Packet (ZLP) after transfers
+                // whose size is an exact multiple of 512 bytes; skip a single ZLP before failing.
+                emptyReads++
+                if (emptyReads >= 2) {
+                    throw IllegalStateException("USB bulk read returned 0 bytes before PTP header")
+                }
+                continue
+            }
+            emptyReads = 0
             headerBuf.write(chunk)
         }
 
