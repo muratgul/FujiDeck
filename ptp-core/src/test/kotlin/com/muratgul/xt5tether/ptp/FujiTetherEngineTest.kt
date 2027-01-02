@@ -181,4 +181,115 @@ class FujiTetherEngineTest {
         engine.step(liveViewEnabled = false)
         assertFalse(transport.deletedHandles.contains(sdCardHandle))
     }
+
+    @Test
+    fun `retries failed save with backoff and deletes only after eventual success`() = runTest {
+        val transport = EngineFakeTransport()
+        val session = PtpSession(transport)
+        session.openSession()
+
+        val handle = 0x00000303L
+        val data = byteArrayOf(10, 20, 30, 40)
+        transport.stillObjects[handle] = ObjectInfo.parse(
+            TestObjectInfoBuilder.build(PtpConstants.FUJI_STILL_STORE, ObjectInfo.FORMAT_EXIF_JPEG, data.size.toLong(), "RETRY.JPG")
+        ) to data
+
+        var now = 1000L
+        var saveCalls = 0
+        val logs = mutableListOf<String>()
+        val engine = FujiTetherEngine(
+            ptp = session,
+            onSavePhoto = { _, _, _ ->
+                saveCalls++
+                saveCalls >= 2 // fail first, succeed second
+            },
+            onLiveViewFrame = { _, _ -> },
+            onStatusLog = { logs.add(it) },
+            maxSaveRetries = 3,
+            retryBackoffMs = 500L,
+            clockMs = { now }
+        )
+
+        // First attempt fails -> not deleted, returns 0
+        assertEquals(0, engine.pollStillObjectsOnce())
+        assertEquals(1, saveCalls)
+        assertFalse(transport.deletedHandles.contains(handle))
+        assertTrue(logs.any { it.contains("RETRY.JPG") && it.contains("1/3") })
+
+        // Before backoff expires -> skipped
+        now += 200L
+        assertEquals(0, engine.pollStillObjectsOnce())
+        assertEquals(1, saveCalls)
+
+        // After backoff -> retries and succeeds, then deletes volatile buffer object
+        now += 400L
+        assertEquals(1, engine.pollStillObjectsOnce())
+        assertEquals(2, saveCalls)
+        assertTrue(transport.deletedHandles.contains(handle))
+    }
+
+    @Test
+    fun `reused handle after deletion is downloaded again`() = runTest {
+        val transport = EngineFakeTransport()
+        val session = PtpSession(transport)
+        session.openSession()
+
+        val reusedHandle = 0x00000404L
+        val shot1 = byteArrayOf(1, 2, 3)
+        val shot2 = byteArrayOf(4, 5, 6, 7)
+        val savedNames = mutableListOf<String>()
+
+        val engine = FujiTetherEngine(
+            ptp = session,
+            onSavePhoto = { _, info, _ ->
+                savedNames.add(info.filename)
+                true
+            },
+            onLiveViewFrame = { _, _ -> }
+        )
+
+        transport.stillObjects[reusedHandle] = ObjectInfo.parse(
+            TestObjectInfoBuilder.build(PtpConstants.FUJI_STILL_STORE, ObjectInfo.FORMAT_EXIF_JPEG, shot1.size.toLong(), "SHOT1.JPG")
+        ) to shot1
+        assertEquals(1, engine.pollStillObjectsOnce())
+
+        // Camera reuses the exact same handle for the next shot
+        transport.stillObjects[reusedHandle] = ObjectInfo.parse(
+            TestObjectInfoBuilder.build(PtpConstants.FUJI_STILL_STORE, ObjectInfo.FORMAT_EXIF_JPEG, shot2.size.toLong(), "SHOT2.JPG")
+        ) to shot2
+        assertEquals(1, engine.pollStillObjectsOnce())
+
+        assertEquals(listOf("SHOT1.JPG", "SHOT2.JPG"), savedNames)
+    }
+
+    @Test
+    fun `size mismatch does not delete object and retries up to limit`() = runTest {
+        val transport = EngineFakeTransport()
+        val session = PtpSession(transport)
+        session.openSession()
+
+        val handle = 0x00000505L
+        val truncated = byteArrayOf(1, 2) // expectedSize is 10
+        transport.stillObjects[handle] = ObjectInfo.parse(
+            TestObjectInfoBuilder.build(PtpConstants.FUJI_STILL_STORE, ObjectInfo.FORMAT_EXIF_JPEG, 10L, "TRUNC.JPG")
+        ) to truncated
+
+        var now = 0L
+        val logs = mutableListOf<String>()
+        val engine = FujiTetherEngine(
+            ptp = session,
+            onSavePhoto = { _, _, _ -> true },
+            onLiveViewFrame = { _, _ -> },
+            onStatusLog = { logs.add(it) },
+            maxSaveRetries = 2,
+            retryBackoffMs = 100L,
+            clockMs = { now }
+        )
+
+        assertEquals(0, engine.pollStillObjectsOnce())
+        now += 200L
+        assertEquals(0, engine.pollStillObjectsOnce())
+        assertFalse(transport.deletedHandles.contains(handle))
+        assertTrue(logs.any { it.contains("2 denemede kaydedilemedi") })
+    }
 }

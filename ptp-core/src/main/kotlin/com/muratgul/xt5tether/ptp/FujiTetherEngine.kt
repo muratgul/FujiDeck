@@ -16,9 +16,14 @@ class FujiTetherEngine(
     private val ptp: PtpClient,
     private val onSavePhoto: suspend (handle: Long, info: ObjectInfo, bytes: ByteArray) -> Boolean,
     private val onLiveViewFrame: suspend (jpegBytes: ByteArray, latencyMs: Long) -> Unit,
-    private val onStatusLog: (String) -> Unit = {}
+    private val onStatusLog: (String) -> Unit = {},
+    private val maxSaveRetries: Int = 3,
+    private val retryBackoffMs: Long = 500L,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     private val seenHandles = HashSet<Long>()
+    private val failedSaveAttempts = HashMap<Long, Int>()
+    private val nextRetryAtMs = HashMap<Long, Long>()
     private var liveViewTxId: Long? = null
 
     suspend fun pollStillObjectsOnce(): Int {
@@ -35,31 +40,70 @@ class FujiTetherEngine(
             throw e
         }
 
+        // Prune handles that are no longer present in the buffer so reused handles are never skipped.
+        val activeSet = handles.toHashSet()
+        seenHandles.retainAll(activeSet)
+        failedSaveAttempts.keys.retainAll(activeSet)
+        nextRetryAtMs.keys.retainAll(activeSet)
+
         var downloaded = 0
+        val now = clockMs()
         for (handle in handles) {
             if (handle == PtpConstants.FUJI_LIVE_VIEW_HANDLE) continue
-            if (!seenHandles.add(handle)) continue
+            if (handle in seenHandles) continue
+            val retryAt = nextRetryAtMs[handle]
+            if (retryAt != null && now < retryAt) continue
 
             val info = ptp.getObjectInfo(handle)
             // 0x3001 is PTP Association (directory); ignore it rather than downloading as a photo.
-            if (info.objectFormat == 0x3001) continue
+            if (info.objectFormat == 0x3001) {
+                seenHandles.add(handle)
+                continue
+            }
             val bytes = ptp.getObject(handle, timeoutMs = 20000)
 
             val expectedSize = info.objectCompressedSize
             if (expectedSize > 0L && bytes.size.toLong() != expectedSize) {
-                seenHandles.remove(handle)
                 onStatusLog("Boyut uyumsuzluğu (${info.filename}): beklenen=$expectedSize, gelen=${bytes.size}")
+                scheduleRetryOrGiveUp(handle, info.filename, "boyut uyumsuzluğu")
                 continue
             }
 
             val saved = onSavePhoto(handle, info, bytes)
-            if (saved && info.storageId == PtpConstants.FUJI_STILL_STORE) {
-                runCatching { ptp.deleteObject(handle) }
-                    .onFailure { onStatusLog("Tampon silinemedi (${info.filename}): ${it.message}") }
+            if (saved) {
+                failedSaveAttempts.remove(handle)
+                nextRetryAtMs.remove(handle)
+                if (info.storageId == PtpConstants.FUJI_STILL_STORE) {
+                    val deleted = runCatching { ptp.deleteObject(handle) }
+                        .onFailure { onStatusLog("Tampon silinemedi (${info.filename}): ${it.message}") }
+                        .isSuccess
+                    if (deleted) {
+                        seenHandles.remove(handle)
+                    } else {
+                        seenHandles.add(handle)
+                    }
+                } else {
+                    seenHandles.add(handle)
+                }
+                downloaded++
+            } else {
+                scheduleRetryOrGiveUp(handle, info.filename, "kayıt hatası")
             }
-            downloaded++
         }
         return downloaded
+    }
+
+    private fun scheduleRetryOrGiveUp(handle: Long, filename: String, reason: String) {
+        val attempts = (failedSaveAttempts[handle] ?: 0) + 1
+        failedSaveAttempts[handle] = attempts
+        if (attempts < maxSaveRetries) {
+            nextRetryAtMs[handle] = clockMs() + retryBackoffMs * attempts
+            onStatusLog("UYARI: $filename aktarılamadı ($reason), yeniden denenecek ($attempts/$maxSaveRetries)")
+        } else {
+            nextRetryAtMs.remove(handle)
+            seenHandles.add(handle)
+            onStatusLog("UYARI: $filename $maxSaveRetries denemede kaydedilemedi ($reason). Depolamayı kontrol edin; fotoğraf makineden silinmedi.")
+        }
     }
 
     suspend fun ensureLiveViewStarted() {
