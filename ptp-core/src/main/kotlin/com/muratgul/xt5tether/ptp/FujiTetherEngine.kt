@@ -33,7 +33,9 @@ class FujiTetherEngine(
         } catch (e: PtpException) {
             if (e.responseCode == PtpConstants.RESP_DEVICE_BUSY ||
                 e.responseCode == PtpConstants.RESP_ACCESS_DENIED ||
-                e.responseCode == PtpConstants.RESP_FUJI_INVALID_STATE
+                e.responseCode == PtpConstants.RESP_FUJI_INVALID_STATE ||
+                e.responseCode == PtpConstants.RESP_PARAMETER_NOT_SUPPORTED ||
+                e.responseCode == PtpConstants.RESP_INVALID_STORAGE_ID
             ) {
                 onStatusLog("Still poll skipped (${PtpConstants.responseName(e.responseCode)})")
                 return 0
@@ -124,7 +126,8 @@ class FujiTetherEngine(
             } catch (e: PtpException) {
                 if (e.responseCode == PtpConstants.RESP_DEVICE_BUSY ||
                     e.responseCode == PtpConstants.RESP_FUJI_INVALID_STATE ||
-                    e.responseCode == PtpConstants.RESP_FUJI_WRITE_REFUSED
+                    e.responseCode == PtpConstants.RESP_FUJI_WRITE_REFUSED ||
+                    e.responseCode == PtpConstants.RESP_PARAMETER_NOT_SUPPORTED
                 ) {
                     lastError = e
                     if (attempt < 9) delay(250)

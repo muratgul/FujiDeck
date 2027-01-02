@@ -294,6 +294,7 @@ class TetherForegroundService : Service() {
                                 e.responseCode == PtpConstants.RESP_FUJI_INVALID_STATE ||
                                 e.responseCode == PtpConstants.RESP_SESSION_ALREADY_OPEN ||
                                 e.responseCode == PtpConstants.RESP_INVALID_TRANSACTION_ID ||
+                                e.responseCode == PtpConstants.RESP_PARAMETER_NOT_SUPPORTED ||
                                 e.responseCode == PtpConstants.RESP_GENERAL_ERROR
                             ))
                     if (transientError && stillAttached != null && usbManager.hasPermission(stillAttached) && reconnectAttempt < maxReconnectAttempts) {
