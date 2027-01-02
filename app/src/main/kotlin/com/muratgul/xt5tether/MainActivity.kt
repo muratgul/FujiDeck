@@ -33,39 +33,19 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.muratgul.xt5tether.data.TetherSettingsStore
 import com.muratgul.xt5tether.discovery.DiscoveryLogger
+import com.muratgul.xt5tether.ptp.PtpConstants
 import com.muratgul.xt5tether.service.TetherForegroundService
 import com.muratgul.xt5tether.service.TetherSessionStore
 import com.muratgul.xt5tether.service.TetherUiState
 import com.muratgul.xt5tether.ui.TetherScreen
-import com.muratgul.xt5tether.ui.WifiUiState
-import com.muratgul.xt5tether.wifi.WifiCameraDiscovery
-import com.muratgul.xt5tether.wifi.WifiDiscoveryRunner
 import com.muratgul.xt5tether.ui.theme.Xt5TetherTheme
 import com.muratgul.xt5tether.usb.UsbDeviceFinder
+import com.muratgul.xt5tether.wifi.WifiDiscoveryStore
 
 class MainActivity : ComponentActivity() {
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* best effort */ }
-
-    private val usbPermissionReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == ACTION_USB_PERMISSION) {
-                val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                }
-                if (granted && device != null) {
-                    startDiscoveryService(device)
-                } else {
-                    TetherSessionStore.update(TetherUiState.Error("USB erişim izni reddedildi."))
-                }
-            }
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -80,20 +60,16 @@ class MainActivity : ComponentActivity() {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
-        val filter = IntentFilter(ACTION_USB_PERMISSION)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(usbPermissionReceiver, filter, RECEIVER_EXPORTED)
-        } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(usbPermissionReceiver, filter)
-        }
+        ensureAppUsbPermissionReceiver(applicationContext)
 
-        handleUsbIntent(intent)
+        if (savedInstanceState == null) {
+            handleUsbIntent(intent)
+        }
 
         setContent {
             var settings by remember { mutableStateOf(TetherSettingsStore.load(this)) }
             var maxBrightness by remember { mutableStateOf(false) }
-            var wifiUiState by remember { mutableStateOf(WifiUiState()) }
+            val wifiUiState by WifiDiscoveryStore.uiState.collectAsStateWithLifecycle()
             val uiScope = rememberCoroutineScope()
 
             LaunchedEffect(maxBrightness) {
@@ -132,49 +108,20 @@ class MainActivity : ComponentActivity() {
                     onConnectSimulatedClick = { startSimulatedService() },
                     wifiUiState = wifiUiState,
                     onScanWifiClick = {
-                        if (!wifiUiState.isScanning && !wifiUiState.isDiscovering) {
-                            wifiUiState = wifiUiState.copy(isScanning = true, scanNotice = null)
-                            uiScope.launch {
-                                val found = WifiCameraDiscovery.scanForPtpIpCameras(
-                                    context = this@MainActivity,
-                                    port = settings.wifiPort,
-                                    preferredHost = settings.wifiHost
-                                )
-                                wifiUiState = wifiUiState.copy(
-                                    isScanning = false,
-                                    discoveredEndpoints = found,
-                                    scanNotice = if (found.isEmpty()) {
-                                        "Açık PTP/IP (port ${settings.wifiPort}) kamerası bulunamadı. IP'yi elle girip deneyebilirsiniz."
-                                    } else {
-                                        "${found.size} aday bulundu."
-                                    }
-                                )
-                                if (found.isNotEmpty() && settings.wifiHost != found.first().host) {
-                                    val updated = settings.copy(wifiHost = found.first().host)
-                                    settings = updated
-                                    TetherSettingsStore.save(this@MainActivity, updated)
-                                }
-                            }
-                        }
+                        WifiDiscoveryStore.scan(
+                            appContext = applicationContext,
+                            settings = settings,
+                            onHostUpdated = { settings = it }
+                        )
                     },
                     onRunWifiDiscoveryClick = { host, port ->
-                        if (!wifiUiState.isDiscovering) {
-                            val updated = settings.copy(wifiHost = host, wifiPort = port)
-                            settings = updated
-                            TetherSettingsStore.save(this@MainActivity, updated)
-                            wifiUiState = wifiUiState.copy(isDiscovering = true, outcome = null)
-                            uiScope.launch {
-                                val outcome = WifiDiscoveryRunner.runDiscovery(
-                                    context = this@MainActivity,
-                                    host = host,
-                                    port = port
-                                )
-                                wifiUiState = wifiUiState.copy(
-                                    isDiscovering = false,
-                                    outcome = outcome
-                                )
-                            }
-                        }
+                        WifiDiscoveryStore.runDiscovery(
+                            appContext = applicationContext,
+                            settings = settings,
+                            host = host,
+                            port = port,
+                            onSettingsUpdated = { settings = it }
+                        )
                     },
                     onToggleLiveView = { enabled -> TetherSessionStore.setLiveViewEnabled(enabled) },
                     onSimulatedShot = { mode -> TetherSessionStore.triggerSimulatedShot(mode) },
@@ -200,6 +147,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleUsbIntent(intent: Intent?) {
+        if (TetherSessionStore.state.value !is TetherUiState.Disconnected) {
+            return
+        }
+        val usbManager = getSystemService(USB_SERVICE) as UsbManager
         if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
             val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
@@ -207,16 +158,15 @@ class MainActivity : ComponentActivity() {
                 @Suppress("DEPRECATION")
                 intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
             }
-            if (device != null) {
+            if (device != null && device.vendorId == PtpConstants.FUJI_VENDOR_ID) {
                 connectOrRequestPermission(device)
                 return
             }
         }
-        val usbManager = getSystemService(USB_SERVICE) as UsbManager
         val found = UsbDeviceFinder.findFujifilmDevice(usbManager)
-        if (found != null && TetherSessionStore.state.value is TetherUiState.Disconnected) {
+        if (found != null) {
             connectOrRequestPermission(found)
-        } else if (TetherSessionStore.state.value is TetherUiState.Disconnected) {
+        } else {
             TetherSessionStore.update(
                 TetherUiState.Disconnected(UsbDeviceFinder.describeAttachedDevices(usbManager))
             )
@@ -260,11 +210,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startDiscoveryService(device: UsbDevice) {
-        val svcIntent = Intent(this, TetherForegroundService::class.java).apply {
-            action = TetherForegroundService.ACTION_CONNECT_AND_DISCOVER
-            putExtra(TetherForegroundService.EXTRA_USB_DEVICE, device)
-        }
-        ContextCompat.startForegroundService(this, svcIntent)
+        startDiscoveryService(applicationContext, device)
     }
 
     private fun startSimulatedService() {
@@ -283,12 +229,49 @@ class MainActivity : ComponentActivity() {
         startActivity(Intent.createChooser(share, "Fotoğrafı Paylaş"))
     }
 
-    override fun onDestroy() {
-        runCatching { unregisterReceiver(usbPermissionReceiver) }
-        super.onDestroy()
-    }
-
     companion object {
         private const val ACTION_USB_PERMISSION = "com.muratgul.xt5tether.USB_PERMISSION"
+
+        @Volatile
+        private var receiverRegistered = false
+
+        private val appUsbPermissionReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (context == null || intent?.action != ACTION_USB_PERMISSION) return
+                val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                }
+                if (granted && device != null && device.vendorId == PtpConstants.FUJI_VENDOR_ID) {
+                    startDiscoveryService(context.applicationContext, device)
+                } else {
+                    TetherSessionStore.update(TetherUiState.Error("USB erişim izni reddedildi."))
+                }
+            }
+        }
+
+        @Synchronized
+        private fun ensureAppUsbPermissionReceiver(appContext: Context) {
+            if (receiverRegistered) return
+            val filter = IntentFilter(ACTION_USB_PERMISSION)
+            ContextCompat.registerReceiver(
+                appContext,
+                appUsbPermissionReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            receiverRegistered = true
+        }
+
+        private fun startDiscoveryService(appContext: Context, device: UsbDevice) {
+            val svcIntent = Intent(appContext, TetherForegroundService::class.java).apply {
+                action = TetherForegroundService.ACTION_CONNECT_AND_DISCOVER
+                putExtra(TetherForegroundService.EXTRA_USB_DEVICE, device)
+            }
+            ContextCompat.startForegroundService(appContext, svcIntent)
+        }
     }
 }
