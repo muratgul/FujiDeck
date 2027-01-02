@@ -119,11 +119,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.muratgul.xt5tether.audio.AudioMeterReading
 import com.muratgul.xt5tether.data.CapturedPhoto
 import com.muratgul.xt5tether.data.TetherSettings
 import com.muratgul.xt5tether.service.CameraRemoteCommand
 import com.muratgul.xt5tether.service.TetherSessionStore
 import com.muratgul.xt5tether.service.TetherUiState
+import com.muratgul.xt5tether.streaming.RtmpStreamState
 import com.muratgul.xt5tether.ui.theme.AppThemeMode
 import com.muratgul.xt5tether.usb.SimCaptureMode
 import kotlinx.coroutines.Dispatchers
@@ -208,6 +210,12 @@ fun TetherScreen(
     onShareCrashLogClick: (File) -> Unit,
     onDismissCrashLogClick: () -> Unit,
     onImportCubeLut: ((Lut3D?, String) -> Unit) -> Unit,
+    audioReading: AudioMeterReading,
+    rtmpState: RtmpStreamState,
+    onSetAudioMeterEnabled: (Boolean, (Boolean) -> Unit) -> Unit,
+    onSubmitRtmpFrame: (Bitmap?) -> Unit,
+    onStartRtmpStream: (serverUrl: String, streamKey: String, fps: Int) -> Unit,
+    onStopRtmpStream: () -> Unit,
     onToggleLiveView: (Boolean) -> Unit,
     onSimulatedShot: (SimCaptureMode) -> Unit,
     onSharePhotoClick: (Uri) -> Unit,
@@ -247,6 +255,12 @@ fun TetherScreen(
             onSharePhotoClick = onSharePhotoClick,
             onShareLogClick = onShareLogClick,
             onImportCubeLut = onImportCubeLut,
+            audioReading = audioReading,
+            rtmpState = rtmpState,
+            onSetAudioMeterEnabled = onSetAudioMeterEnabled,
+            onSubmitRtmpFrame = onSubmitRtmpFrame,
+            onStartRtmpStream = onStartRtmpStream,
+            onStopRtmpStream = onStopRtmpStream,
             onDisconnectClick = onDisconnectClick
         )
 
@@ -985,6 +999,12 @@ private fun ConnectedTetherView(
     onSharePhotoClick: (Uri) -> Unit,
     onShareLogClick: (File) -> Unit,
     onImportCubeLut: ((Lut3D?, String) -> Unit) -> Unit,
+    audioReading: AudioMeterReading,
+    rtmpState: RtmpStreamState,
+    onSetAudioMeterEnabled: (Boolean, (Boolean) -> Unit) -> Unit,
+    onSubmitRtmpFrame: (Bitmap?) -> Unit,
+    onStartRtmpStream: (serverUrl: String, streamKey: String, fps: Int) -> Unit,
+    onStopRtmpStream: () -> Unit,
     onDisconnectClick: () -> Unit
 ) {
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -1015,6 +1035,7 @@ private fun ConnectedTetherView(
     var touchFocusMode by remember { mutableStateOf(false) }
     var cinemaConfig by remember { mutableStateOf(CinemaMonitorConfig()) }
     var showCinemaToolsDialog by remember { mutableStateOf(false) }
+    var showRtmpDialog by remember { mutableStateOf(false) }
     var lutImportNotice by remember { mutableStateOf<String?>(null) }
     var availableLuts by remember { mutableStateOf(Lut3D.builtInPresets()) }
     var gradedLiveViewBmp by remember { mutableStateOf<Bitmap?>(null) }
@@ -1212,6 +1233,11 @@ private fun ConnectedTetherView(
             ) {
                 if (state.liveViewEnabled && lvBmp != null) {
                     val displayBmp = gradedLiveViewBmp ?: lvBmp
+                    LaunchedEffect(displayBmp, rtmpState) {
+                        if (rtmpState is RtmpStreamState.Live || rtmpState is RtmpStreamState.Connecting) {
+                            onSubmitRtmpFrame(displayBmp)
+                        }
+                    }
                     val scaleXSigned = (if (mirrorLiveView) -lvZoomScale else lvZoomScale) * cinemaConfig.anamorphicRatio
                     val zoomModifier = Modifier
                         .fillMaxSize()
@@ -1253,6 +1279,14 @@ private fun ConnectedTetherView(
                         afLocked = state.cameraState.afLocked,
                         touchFocusMode = touchFocusMode
                     )
+
+                    if (cinemaConfig.showTallyBorder && state.cameraState.isRecordingVideo) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .border(3.dp, Color(0xFFEF4444))
+                        )
+                    }
 
                     lvAnalysis?.falseColorMask?.let { fc ->
                         Image(
@@ -1487,11 +1521,14 @@ private fun ConnectedTetherView(
                         }
                     }
 
-                    // Landscape Bottom-Left: Scope (live) + Simulator pills
+                    // Landscape Bottom-Left: Audio VU Meter + Scope (live) + Simulator pills
                     Column(
                         modifier = Modifier.align(Alignment.BottomStart),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        if (cinemaConfig.showAudioMeter) {
+                            AudioMeterPill(reading = audioReading)
+                        }
                         if (activePhoto == null && effectiveScopeMode != ScopeMode.NONE) {
                             lvAnalysis?.let {
                                 ScopeOverlayCard(
@@ -1688,6 +1725,12 @@ private fun ConnectedTetherView(
                                 )
                             }
                         }
+                        if (cinemaConfig.showAudioMeter) {
+                            AudioMeterPill(
+                                reading = audioReading,
+                                modifier = Modifier.align(Alignment.Start)
+                            )
+                        }
                         if (activePhoto == null) {
                             CameraRemoteControlDock(
                                 cameraState = state.cameraState,
@@ -1771,9 +1814,15 @@ private fun ConnectedTetherView(
             config = cinemaConfig,
             availableLuts = availableLuts,
             lutImportNotice = lutImportNotice,
+            rtmpState = rtmpState,
             onConfigChange = { updated ->
                 cinemaConfig = updated
                 showHistogram = updated.scopeMode == ScopeMode.HISTOGRAM
+            },
+            onToggleAudioMeter = { enable ->
+                onSetAudioMeterEnabled(enable) { active ->
+                    cinemaConfig = cinemaConfig.copy(showAudioMeter = active)
+                }
             },
             onImportCubeClick = {
                 onImportCubeLut { imported, notice ->
@@ -1784,7 +1833,20 @@ private fun ConnectedTetherView(
                     }
                 }
             },
+            onOpenRtmpDialog = {
+                showCinemaToolsDialog = false
+                showRtmpDialog = true
+            },
             onDismiss = { showCinemaToolsDialog = false }
+        )
+    }
+
+    if (showRtmpDialog) {
+        RtmpStreamDialog(
+            state = rtmpState,
+            onStart = { url, key -> onStartRtmpStream(url, key, cinemaConfig.projectFps) },
+            onStop = onStopRtmpStream,
+            onDismiss = { showRtmpDialog = false }
         )
     }
 

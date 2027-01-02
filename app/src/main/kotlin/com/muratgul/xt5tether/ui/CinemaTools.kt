@@ -22,16 +22,25 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -42,8 +51,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.muratgul.xt5tether.audio.AudioMeterReading
+import com.muratgul.xt5tether.streaming.RtmpStreamState
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -56,7 +68,9 @@ data class CinemaMonitorConfig(
     val peakingThreshold: Int = 48,
     val peakingColorArgb: Int = AndroidColor.argb(220, 16, 185, 129),
     val showShutterAngle: Boolean = false,
-    val projectFps: Int = 24
+    val projectFps: Int = 24,
+    val showTallyBorder: Boolean = true,
+    val showAudioMeter: Boolean = false
 )
 
 fun computeShutterAngleLabel(shutterLabel: String?, projectFps: Int): String? {
@@ -160,8 +174,11 @@ fun CinemaToolsDialog(
     config: CinemaMonitorConfig,
     availableLuts: List<Lut3D>,
     lutImportNotice: String?,
+    rtmpState: RtmpStreamState,
     onConfigChange: (CinemaMonitorConfig) -> Unit,
+    onToggleAudioMeter: (Boolean) -> Unit,
     onImportCubeClick: () -> Unit,
+    onOpenRtmpDialog: () -> Unit,
     onDismiss: () -> Unit
 ) {
     AlertDialog(
@@ -271,7 +288,17 @@ fun CinemaToolsDialog(
                     }
                 }
 
-                // Shutter Angle toggle
+                // Project FPS + Shutter Angle
+                Text("Proje Kare Hızı (FPS)", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(24, 25, 30, 60).forEach { fps ->
+                        ChoiceChip(
+                            label = "${fps}p",
+                            selected = config.projectFps == fps,
+                            onClick = { onConfigChange(config.copy(projectFps = fps)) }
+                        )
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -286,10 +313,188 @@ fun CinemaToolsDialog(
                         onCheckedChange = { onConfigChange(config.copy(showShutterAngle = it)) }
                     )
                 }
+
+                // Tally border toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column {
+                        Text("Tally Çerçevesi (Kayıt Işığı)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Video kaydında ekran kenarını kırmızı yakar", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(
+                        checked = config.showTallyBorder,
+                        onCheckedChange = { onConfigChange(config.copy(showTallyBorder = it)) }
+                    )
+                }
+
+                // Audio VU meter toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column {
+                        Text("Ses Seviye Ölçer (VU Meter)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Telefon mikrofonundan canlı dB ölçer", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(
+                        checked = config.showAudioMeter,
+                        onCheckedChange = onToggleAudioMeter
+                    )
+                }
+
+                // RTMP Live Stream button
+                OutlinedButton(
+                    onClick = onOpenRtmpDialog,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.LiveTv, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (rtmpState is RtmpStreamState.Live) "Canlı Yayın (RTMP — YAYINDA)"
+                        else "Canlı Yayın Ayarları (RTMP / RTMPS)"
+                    )
+                }
             }
         },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text("Tamam") }
+        }
+    )
+}
+
+@Composable
+fun AudioMeterPill(
+    reading: AudioMeterReading,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = Color(0xCC0B0F14),
+        shape = RoundedCornerShape(10.dp),
+        modifier = modifier.border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(10.dp))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Mic,
+                contentDescription = null,
+                tint = if (reading.isClipping) Color(0xFFEF4444) else Color(0xFF4ADE80),
+                modifier = Modifier.size(13.dp)
+            )
+            Canvas(modifier = Modifier.size(width = 76.dp, height = 8.dp)) {
+                drawRect(color = Color(0x33FFFFFF), size = size)
+                val fillW = (reading.levelNorm.coerceIn(0f, 1f) * size.width)
+                val barColor = when {
+                    reading.isClipping || reading.levelNorm > 0.88f -> Color(0xFFEF4444)
+                    reading.levelNorm > 0.68f -> Color(0xFFFACC15)
+                    else -> Color(0xFF22C55E)
+                }
+                drawRect(color = barColor, size = Size(fillW, size.height))
+                val peakX = (reading.peakNorm.coerceIn(0f, 1f) * size.width)
+                drawLine(Color.White, Offset(peakX, 0f), Offset(peakX, size.height), strokeWidth = 2f)
+            }
+            Text(
+                text = String.format(Locale.US, "%.0fdB", reading.dbFs),
+                color = if (reading.isClipping) Color(0xFFFCA5A5) else Color.White,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+    }
+}
+
+@Composable
+fun RtmpStreamDialog(
+    state: RtmpStreamState,
+    onStart: (serverUrl: String, streamKey: String) -> Unit,
+    onStop: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var serverUrl by remember { mutableStateOf("rtmp://a.rtmp.youtube.com/live2") }
+    var streamKey by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Canlı Yayın (RTMP / RTMPS)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Aktif 3D LUT uygulanmış canlı görüntüyü H.264 olarak RTMP/RTMPS sunucusuna yayınlar.",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ChoiceChip(
+                        label = "YouTube",
+                        selected = serverUrl.contains("youtube", ignoreCase = true),
+                        onClick = { serverUrl = "rtmp://a.rtmp.youtube.com/live2" }
+                    )
+                    ChoiceChip(
+                        label = "Facebook (RTMPS)",
+                        selected = serverUrl.contains("facebook", ignoreCase = true),
+                        onClick = { serverUrl = "rtmps://live-api-s.facebook.com:443/rtmp/" }
+                    )
+                }
+                OutlinedTextField(
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    label = { Text("RTMP / RTMPS Sunucu Adresi") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = streamKey,
+                    onValueChange = { streamKey = it },
+                    label = { Text("Yayın Anahtarı (Stream Key)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                when (state) {
+                    RtmpStreamState.Idle -> Unit
+                    is RtmpStreamState.Connecting -> Text(
+                        "Bağlanıyor: ${state.target}...",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    is RtmpStreamState.Live -> Text(
+                        "YAYINDA • ${state.elapsedSec}s • ${state.kbps} kbps • ${state.framesSent} kare",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFEF4444)
+                    )
+                    is RtmpStreamState.Error -> Text(
+                        state.message,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (state is RtmpStreamState.Live || state is RtmpStreamState.Connecting) {
+                Button(
+                    onClick = onStop,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                ) {
+                    Text("Yayını Durdur")
+                }
+            } else {
+                Button(onClick = { onStart(serverUrl, streamKey) }) {
+                    Text("Yayını Başlat")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Kapat") }
         }
     )
 }

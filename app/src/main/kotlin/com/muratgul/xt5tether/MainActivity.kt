@@ -31,6 +31,7 @@ import androidx.core.view.WindowCompat
 import kotlinx.coroutines.launch
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.muratgul.xt5tether.audio.AudioLevelMonitor
 import com.muratgul.xt5tether.data.TetherSettingsStore
 import com.muratgul.xt5tether.discovery.CrashLogger
 import com.muratgul.xt5tether.discovery.DiscoveryLogger
@@ -38,6 +39,7 @@ import com.muratgul.xt5tether.ptp.PtpConstants
 import com.muratgul.xt5tether.service.TetherForegroundService
 import com.muratgul.xt5tether.service.TetherSessionStore
 import com.muratgul.xt5tether.service.TetherUiState
+import com.muratgul.xt5tether.streaming.RtmpLiveStreamer
 import com.muratgul.xt5tether.ui.Lut3D
 import com.muratgul.xt5tether.ui.TetherScreen
 import com.muratgul.xt5tether.ui.theme.Xt5TetherTheme
@@ -48,6 +50,15 @@ class MainActivity : ComponentActivity() {
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* best effort */ }
+
+    private var onAudioPermissionResult: ((Boolean) -> Unit)? = null
+    private val audioPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            onAudioPermissionResult?.invoke(granted)
+        }
+
+    private val audioLevelMonitor = AudioLevelMonitor()
+    private val rtmpLiveStreamer = RtmpLiveStreamer()
 
     private var onLutPickedCallback: ((Lut3D?, String) -> Unit)? = null
     private val cubeLutPickerLauncher =
@@ -162,6 +173,26 @@ class MainActivity : ComponentActivity() {
                         onLutPickedCallback = callback
                         cubeLutPickerLauncher.launch(arrayOf("*/*"))
                     },
+                    audioReading = audioLevelMonitor.reading.collectAsStateWithLifecycle().value,
+                    rtmpState = rtmpLiveStreamer.state.collectAsStateWithLifecycle().value,
+                    onSetAudioMeterEnabled = { enabled, onResult ->
+                        if (!enabled) {
+                            audioLevelMonitor.stop()
+                            onResult(false)
+                        } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                            audioLevelMonitor.start()
+                            onResult(true)
+                        } else {
+                            onAudioPermissionResult = { granted ->
+                                if (granted) audioLevelMonitor.start()
+                                onResult(granted)
+                            }
+                            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    },
+                    onSubmitRtmpFrame = { bmp -> rtmpLiveStreamer.submitFrame(bmp) },
+                    onStartRtmpStream = { url, key, fps -> rtmpLiveStreamer.start(serverUrl = url, streamKey = key, fps = fps) },
+                    onStopRtmpStream = { rtmpLiveStreamer.stop() },
                     onToggleLiveView = { enabled -> TetherSessionStore.setLiveViewEnabled(enabled) },
                     onSimulatedShot = { mode -> TetherSessionStore.triggerSimulatedShot(mode) },
                     onSharePhotoClick = { uri -> sharePhotoUri(uri) },
@@ -275,6 +306,12 @@ class MainActivity : ComponentActivity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(Intent.createChooser(share, "Fotoğrafı Paylaş"))
+    }
+
+    override fun onDestroy() {
+        audioLevelMonitor.stop()
+        rtmpLiveStreamer.stop()
+        super.onDestroy()
     }
 
     companion object {
