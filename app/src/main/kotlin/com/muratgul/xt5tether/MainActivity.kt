@@ -126,6 +126,12 @@ class MainActivity : ComponentActivity() {
                             onSettingsUpdated = { settings = it }
                         )
                     },
+                    onConnectWifiTetherClick = { host, port ->
+                        val updated = settings.copy(wifiHost = host, wifiPort = port)
+                        settings = updated
+                        TetherSettingsStore.save(this, updated)
+                        startWifiTetherService(host, port)
+                    },
                     crashLogFile = crashLogFile,
                     onShareCrashLogClick = { file ->
                         val share = CrashLogger.createShareIntent(this, file)
@@ -228,6 +234,15 @@ class MainActivity : ComponentActivity() {
     private fun startSimulatedService() {
         val svcIntent = Intent(this, TetherForegroundService::class.java).apply {
             action = TetherForegroundService.ACTION_CONNECT_SIMULATED
+        }
+        ContextCompat.startForegroundService(this, svcIntent)
+    }
+
+    private fun startWifiTetherService(host: String, port: Int) {
+        val svcIntent = Intent(this, TetherForegroundService::class.java).apply {
+            action = TetherForegroundService.ACTION_CONNECT_WIFI
+            putExtra(TetherForegroundService.EXTRA_WIFI_HOST, host)
+            putExtra(TetherForegroundService.EXTRA_WIFI_PORT, port)
         }
         ContextCompat.startForegroundService(this, svcIntent)
     }

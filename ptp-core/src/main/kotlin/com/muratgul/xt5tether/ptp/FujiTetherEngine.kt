@@ -19,7 +19,8 @@ class FujiTetherEngine(
     private val onStatusLog: (String) -> Unit = {},
     private val maxSaveRetries: Int = 3,
     private val retryBackoffMs: Long = 500L,
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val skipRafDownloads: () -> Boolean = { false }
 ) {
     private val seenHandles = HashSet<Long>()
     private val failedSaveAttempts = HashMap<Long, Int>()
@@ -58,6 +59,11 @@ class FujiTetherEngine(
             // 0x3001 is PTP Association (directory); ignore it rather than downloading as a photo.
             if (info.objectFormat == 0x3001) {
                 seenHandles.add(handle)
+                continue
+            }
+            if (info.isRaf && skipRafDownloads()) {
+                seenHandles.add(handle)
+                onStatusLog("Wi-Fi (Sadece JPEG): ${info.filename} atlandı")
                 continue
             }
             val bytes = ptp.getObject(handle, timeoutMs = 20000)

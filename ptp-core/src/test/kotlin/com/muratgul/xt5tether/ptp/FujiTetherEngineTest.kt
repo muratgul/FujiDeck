@@ -292,4 +292,38 @@ class FujiTetherEngineTest {
         assertFalse(transport.deletedHandles.contains(handle))
         assertTrue(logs.any { it.contains("2 denemede kaydedilemedi") })
     }
+
+    @Test
+    fun `skipRafDownloads skips RAF files while still downloading JPEG`() = runTest {
+        val transport = EngineFakeTransport()
+        val session = PtpSession(transport)
+        session.openSession()
+
+        val jpgData = byteArrayOf(1, 2, 3)
+        val rafData = byteArrayOf(4, 5, 6, 7)
+        val jpgHandle = 0x00000601L
+        val rafHandle = 0x00000602L
+        transport.stillObjects[jpgHandle] = ObjectInfo.parse(
+            TestObjectInfoBuilder.build(PtpConstants.FUJI_STILL_STORE, ObjectInfo.FORMAT_EXIF_JPEG, jpgData.size.toLong(), "DSCF0100.JPG")
+        ) to jpgData
+        transport.stillObjects[rafHandle] = ObjectInfo.parse(
+            TestObjectInfoBuilder.build(PtpConstants.FUJI_STILL_STORE, ObjectInfo.FORMAT_FUJI_RAF, rafData.size.toLong(), "DSCF0100.RAF")
+        ) to rafData
+
+        val saved = mutableListOf<String>()
+        val engine = FujiTetherEngine(
+            ptp = session,
+            onSavePhoto = { _, info, _ ->
+                saved.add(info.filename)
+                true
+            },
+            onLiveViewFrame = { _, _ -> },
+            skipRafDownloads = { true }
+        )
+
+        assertEquals(1, engine.pollStillObjectsOnce())
+        assertEquals(listOf("DSCF0100.JPG"), saved)
+        assertTrue(transport.deletedHandles.contains(jpgHandle))
+        assertFalse(transport.deletedHandles.contains(rafHandle))
+    }
 }

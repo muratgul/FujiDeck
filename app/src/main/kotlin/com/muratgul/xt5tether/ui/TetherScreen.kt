@@ -200,6 +200,7 @@ fun TetherScreen(
     wifiUiState: WifiUiState,
     onScanWifiClick: () -> Unit,
     onRunWifiDiscoveryClick: (host: String, port: Int) -> Unit,
+    onConnectWifiTetherClick: (host: String, port: Int) -> Unit,
     crashLogFile: File?,
     onShareCrashLogClick: (File) -> Unit,
     onDismissCrashLogClick: () -> Unit,
@@ -221,6 +222,7 @@ fun TetherScreen(
             wifiUiState = wifiUiState,
             onScanWifiClick = onScanWifiClick,
             onRunWifiDiscoveryClick = onRunWifiDiscoveryClick,
+            onConnectWifiTetherClick = onConnectWifiTetherClick,
             crashLogFile = crashLogFile,
             onShareCrashLogClick = onShareCrashLogClick,
             onDismissCrashLogClick = onDismissCrashLogClick,
@@ -310,6 +312,7 @@ private fun DisconnectedView(
     wifiUiState: WifiUiState,
     onScanWifiClick: () -> Unit,
     onRunWifiDiscoveryClick: (host: String, port: Int) -> Unit,
+    onConnectWifiTetherClick: (host: String, port: Int) -> Unit,
     crashLogFile: File?,
     onShareCrashLogClick: (File) -> Unit,
     onDismissCrashLogClick: () -> Unit,
@@ -571,12 +574,12 @@ private fun DisconnectedView(
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Wi-Fi PTP/IP Keşfi (Faz 1)",
+                                    text = "Wi-Fi PTP/IP Tether",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Önce kameranın Wi-Fi ağına (veya ortak ağa) bağlanın.",
+                                    text = "Önce kameranın Wi-Fi ağına (veya ortak ağa/hotspota) bağlanın.",
                                     fontSize = 12.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -607,13 +610,52 @@ private fun DisconnectedView(
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Wi-Fi'da yalnızca JPEG indir",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Büyük .RAF dosyaları kartta kalır, aktarım hızlanır.",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = settings.wifiJpegOnly,
+                                onCheckedChange = { checked ->
+                                    onSettingsChange(settings.copy(wifiJpegOnly = checked))
+                                }
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                val parsedPort = portInput.toIntOrNull()?.takeIf { it in 1..65535 } ?: 15740
+                                onConnectWifiTetherClick(hostInput.trim().ifEmpty { "192.168.0.1" }, parsedPort)
+                            },
+                            enabled = !wifiUiState.isDiscovering,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(vertical = 13.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Wi-Fi Tether Başlat", fontWeight = FontWeight.SemiBold)
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             OutlinedButton(
                                 onClick = onScanWifiClick,
                                 enabled = !wifiUiState.isScanning && !wifiUiState.isDiscovering,
                                 shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(vertical = 12.dp),
+                                contentPadding = PaddingValues(vertical = 11.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
                                 if (wifiUiState.isScanning) {
@@ -625,25 +667,24 @@ private fun DisconnectedView(
                                 }
                                 Text("Ağda Tara")
                             }
-                            Button(
+                            OutlinedButton(
                                 onClick = {
                                     val parsedPort = portInput.toIntOrNull()?.takeIf { it in 1..65535 } ?: 15740
                                     onRunWifiDiscoveryClick(hostInput.trim().ifEmpty { "192.168.0.1" }, parsedPort)
                                 },
                                 enabled = !wifiUiState.isDiscovering,
                                 shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(vertical = 12.dp),
-                                modifier = Modifier.weight(1.4f)
+                                contentPadding = PaddingValues(vertical = 11.dp),
+                                modifier = Modifier.weight(1.2f)
                             ) {
                                 if (wifiUiState.isDiscovering) {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = MaterialTheme.colorScheme.onPrimary
+                                        strokeWidth = 2.dp
                                     )
                                     Spacer(Modifier.width(8.dp))
                                 }
-                                Text("Keşif Testi Başlat", fontWeight = FontWeight.SemiBold)
+                                Text("Keşif Testi (Log)")
                             }
                         }
 

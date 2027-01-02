@@ -22,6 +22,7 @@ import com.muratgul.xt5tether.MainActivity
 import com.muratgul.xt5tether.data.CapturedPhoto
 import com.muratgul.xt5tether.data.MediaStorePhotoRepository
 import com.muratgul.xt5tether.data.SavePhotoResult
+import com.muratgul.xt5tether.data.TetherSettingsStore
 import com.muratgul.xt5tether.discovery.DiscoveryLogger
 import com.muratgul.xt5tether.ptp.CameraControlState
 import com.muratgul.xt5tether.ptp.CameraPropState
@@ -29,13 +30,18 @@ import com.muratgul.xt5tether.ptp.FujiCameraController
 import com.muratgul.xt5tether.ptp.FujiDiscoveryResult
 import com.muratgul.xt5tether.ptp.FujiSession
 import com.muratgul.xt5tether.ptp.FujiTetherEngine
+import com.muratgul.xt5tether.ptp.PtpClient
 import com.muratgul.xt5tether.ptp.PtpConstants
+import com.muratgul.xt5tether.ptp.PtpIpConstants
+import com.muratgul.xt5tether.ptp.PtpIpException
+import com.muratgul.xt5tether.ptp.PtpIpSession
 import com.muratgul.xt5tether.ptp.PtpSession
 import com.muratgul.xt5tether.ptp.PtpTransport
 import com.muratgul.xt5tether.usb.AndroidUsbPtpTransport
 import com.muratgul.xt5tether.usb.SimCaptureMode
 import com.muratgul.xt5tether.usb.SimulatedFujiTransport
 import com.muratgul.xt5tether.usb.UsbDeviceFinder
+import com.muratgul.xt5tether.wifi.AndroidPtpIpTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -154,7 +160,7 @@ class TetherForegroundService : Service() {
     @Volatile
     private var activeSessionMode: SessionMode = SessionMode.NONE
     @Volatile
-    private var activeTransport: PtpTransport? = null
+    private var activeTransportClose: (() -> Unit)? = null
     private var activeEngine: FujiTetherEngine? = null
     private lateinit var photoRepo: MediaStorePhotoRepository
 
@@ -211,6 +217,12 @@ class TetherForegroundService : Service() {
                 startForegroundWithStatus("Sahte X-T5 (Emülatör) bağlanıyor...", isSimulated = true)
                 startSimulatedSession()
             }
+            ACTION_CONNECT_WIFI -> {
+                val host = intent.getStringExtra(EXTRA_WIFI_HOST)?.trim().orEmpty().ifEmpty { "192.168.0.1" }
+                val port = intent.getIntExtra(EXTRA_WIFI_PORT, PtpIpConstants.DEFAULT_PORT)
+                startForegroundWithStatus("X-T5 Wi-Fi ($host) bağlanıyor...", isSimulated = false)
+                startWifiSession(host, port)
+            }
             else -> {
                 stopSelf()
             }
@@ -255,12 +267,14 @@ class TetherForegroundService : Service() {
                     val transport = AndroidUsbPtpTransport.open(usbManager, currentDevice)
                     reconnectAttempt = 0
                     runTetherSession(
-                        transport = transport,
+                        ptpClient = PtpSession(transport),
+                        closeTransport = { transport.close() },
                         vendorId = currentDevice.vendorId,
                         productId = currentDevice.productId,
                         deviceName = label,
                         ifaceSummary = transport.interfaceSummary,
-                        isSimulated = false
+                        isSimulated = false,
+                        isWifi = false
                     )
                     break
                 } catch (e: CancellationException) {
@@ -313,12 +327,14 @@ class TetherForegroundService : Service() {
                 val transport = SimulatedFujiTransport()
                 TetherSessionStore.simulatedTransportRef = transport
                 runTetherSession(
-                    transport = transport,
+                    ptpClient = PtpSession(transport),
+                    closeTransport = { transport.close() },
                     vendorId = PtpConstants.FUJI_VENDOR_ID,
                     productId = PtpConstants.FUJI_XT5_PRODUCT_ID,
                     deviceName = "simulated://emulator-xt5",
                     ifaceSummary = "SimulatedFujiTransport (Emülatör Demo)",
-                    isSimulated = true
+                    isSimulated = true,
+                    isWifi = false
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -336,17 +352,77 @@ class TetherForegroundService : Service() {
         }
     }
 
+    private fun startWifiSession(host: String, port: Int) {
+        val previousJob = activeJob
+        activeJob = scope.launch {
+            previousJob?.cancelAndJoin()
+            closeActiveConnection()
+            activeSessionMode = SessionMode.WIFI
+            TetherSessionStore.update(TetherUiState.Connecting("Wi-Fi $host:$port"))
+
+            var reconnectAttempt = 0
+            val maxReconnectAttempts = 3
+            while (isActive) {
+                val transport = AndroidPtpIpTransport(applicationContext)
+                try {
+                    val ptpIp = PtpIpSession(transport)
+                    val handshake = ptpIp.connectAndInit(host = host, port = port, timeoutMs = 6000)
+                    reconnectAttempt = 0
+                    val ifaceSummary = "PTP/IP Wi-Fi ($host:$port) • ${transport.boundWifiSummary} • conn=${handshake.connectionNumber}"
+                    runTetherSession(
+                        ptpClient = ptpIp,
+                        closeTransport = { transport.close() },
+                        vendorId = PtpConstants.FUJI_VENDOR_ID,
+                        productId = PtpConstants.FUJI_XT5_PRODUCT_ID,
+                        deviceName = "ptpip://$host:$port",
+                        ifaceSummary = ifaceSummary,
+                        isSimulated = false,
+                        isWifi = true
+                    )
+                    break
+                } catch (e: CancellationException) {
+                    transport.close()
+                    throw e
+                } catch (e: Exception) {
+                    transport.close()
+                    closeActiveConnection()
+                    val wifiUp = AndroidPtpIpTransport.findWifiNetwork(applicationContext) != null
+                    val transientNet = e is IOException || e is PtpIpException
+                    if (transientNet && wifiUp && reconnectAttempt < maxReconnectAttempts) {
+                        reconnectAttempt++
+                        activeSessionMode = SessionMode.WIFI
+                        TetherSessionStore.update(
+                            TetherUiState.Connecting("Wi-Fi $host yeniden bağlanıyor ($reconnectAttempt/$maxReconnectAttempts)")
+                        )
+                        kotlinx.coroutines.delay(1500L * reconnectAttempt)
+                        continue
+                    }
+                    TetherSessionStore.update(
+                        TetherUiState.Error(
+                            message = formatUserFriendlyError(e, isWifi = true),
+                            detail = e.stackTraceToString()
+                        )
+                    )
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    break
+                }
+            }
+        }
+    }
+
     private suspend fun kotlinx.coroutines.CoroutineScope.runTetherSession(
-        transport: PtpTransport,
+        ptpClient: PtpClient,
+        closeTransport: () -> Unit,
         vendorId: Int,
         productId: Int,
         deviceName: String,
         ifaceSummary: String,
-        isSimulated: Boolean
+        isSimulated: Boolean,
+        isWifi: Boolean
     ) {
-        activeTransport = transport
-        val ptpSession = PtpSession(transport)
-        val fuji = FujiSession(ptpSession)
+        activeTransportClose = closeTransport
+        val fuji = FujiSession(ptpClient)
 
         val discovery = fuji.discover(
             usbVendorId = vendorId,
@@ -354,17 +430,27 @@ class TetherForegroundService : Service() {
             usbDeviceName = deviceName,
             timestampIso = Instant.now().toString()
         )
+        if (isWifi) {
+            val isFujifilm = discovery.deviceInfo.manufacturer.contains("FUJI", ignoreCase = true) ||
+                discovery.deviceInfo.vendorExtensionDesc.contains("Fuji", ignoreCase = true)
+            if (!isFujifilm) {
+                throw IllegalStateException(
+                    "Bağlanılan Wi-Fi PTP/IP cihazı Fujifilm değil (${discovery.deviceInfo.manufacturer} ${discovery.deviceInfo.model})."
+                )
+            }
+        }
 
         val fullLog = buildString {
             appendLine(discovery.formatReport())
-            appendLine("--- Android USB Arayüzü ---")
+            appendLine(if (isWifi) "--- Android Wi-Fi PTP/IP Arayüzü ---" else "--- Android USB Arayüzü ---")
             appendLine(ifaceSummary)
         }
         val logFile = DiscoveryLogger.saveLog(applicationContext, fullLog)
 
-        startForegroundWithStatus("Bağlı: ${discovery.deviceInfo.model}", isSimulated = isSimulated)
+        val notifPrefix = if (isWifi) "Wi-Fi Bağlı" else "Bağlı"
+        startForegroundWithStatus("$notifPrefix: ${discovery.deviceInfo.model}", isSimulated = isSimulated)
         TetherSessionStore.liveViewRequested.value = true
-        val controller = FujiCameraController(ptpSession, discovery.deviceInfo, discovery.storageIds)
+        val controller = FujiCameraController(ptpClient, discovery.deviceInfo, discovery.storageIds)
         var currentCameraState = runCatching { controller.refreshFullState() }.getOrDefault(CameraControlState())
 
         // Drain stale commands from any previous session
@@ -388,7 +474,10 @@ class TetherForegroundService : Service() {
         var shotCounter = 0L
 
         val engine = FujiTetherEngine(
-            ptp = ptpSession,
+            ptp = ptpClient,
+            skipRafDownloads = {
+                isWifi && TetherSettingsStore.load(applicationContext).wifiJpegOnly
+            },
             onSavePhoto = { _, info, bytes ->
                 when (val result = photoRepo.saveAndVerify(info, bytes)) {
                     is SavePhotoResult.Success -> {
@@ -555,7 +644,25 @@ class TetherForegroundService : Service() {
         }
     }
 
-    private fun formatUserFriendlyError(e: Throwable): String {
+    private fun formatUserFriendlyError(e: Throwable, isWifi: Boolean = false): String {
+        if (isWifi) {
+            if (e is PtpIpException) {
+                return "Wi-Fi PTP/IP el sıkışması reddedildi (${e.message}). Makinede 'WIRELESS TETHER SHOOTING' modunun açık olduğunu kontrol edin."
+            }
+            val msg = e.message.orEmpty()
+            return when {
+                msg.contains("Aktif Wi-Fi ağı bulunamadı", ignoreCase = true) -> msg
+                msg.contains("Fujifilm değil", ignoreCase = true) -> msg
+                e is java.net.SocketTimeoutException ->
+                    "Wi-Fi bağlantısı zaman aşımına uğradı. Kamera IP adresini ve Wi-Fi sinyalini kontrol edip tekrar deneyin."
+                e is java.net.ConnectException ->
+                    "Kameranın PTP/IP portuna (15740) bağlanılamadı. Kameranın kablosuz tether modunda ve doğru IP'de olduğundan emin olun."
+                e is IOException ->
+                    "Wi-Fi bağlantısı kesildi ($msg). Sinyali ve kamera gücünü kontrol edip tekrar bağlanın."
+                else ->
+                    "Wi-Fi bağlantısı sırasında beklenmeyen bir sorun oluştu: ${msg.ifBlank { e::class.simpleName }}"
+            }
+        }
         if (e is com.muratgul.xt5tether.ptp.PtpException) {
             return when (e.responseCode) {
                 PtpConstants.RESP_DEVICE_BUSY ->
@@ -590,8 +697,8 @@ class TetherForegroundService : Service() {
         activeSessionMode = SessionMode.NONE
         activeEngine = null
         TetherSessionStore.simulatedTransportRef = null
-        runCatching { activeTransport?.close() }
-        activeTransport = null
+        runCatching { activeTransportClose?.invoke() }
+        activeTransportClose = null
     }
 
     private fun startForegroundWithStatus(text: String, isSimulated: Boolean) {
@@ -647,8 +754,11 @@ class TetherForegroundService : Service() {
     companion object {
         const val ACTION_CONNECT_AND_DISCOVER = "com.muratgul.xt5tether.CONNECT_AND_DISCOVER"
         const val ACTION_CONNECT_SIMULATED = "com.muratgul.xt5tether.CONNECT_SIMULATED"
+        const val ACTION_CONNECT_WIFI = "com.muratgul.xt5tether.CONNECT_WIFI"
         const val ACTION_STOP = "com.muratgul.xt5tether.STOP"
         const val EXTRA_USB_DEVICE = "extra_usb_device"
+        const val EXTRA_WIFI_HOST = "extra_wifi_host"
+        const val EXTRA_WIFI_PORT = "extra_wifi_port"
         private const val CHANNEL_ID = "xt5_tether_channel"
         private const val NOTIFICATION_ID = 1001
     }
