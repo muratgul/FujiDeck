@@ -38,6 +38,7 @@ import com.muratgul.xt5tether.ptp.PtpConstants
 import com.muratgul.xt5tether.service.TetherForegroundService
 import com.muratgul.xt5tether.service.TetherSessionStore
 import com.muratgul.xt5tether.service.TetherUiState
+import com.muratgul.xt5tether.ui.Lut3D
 import com.muratgul.xt5tether.ui.TetherScreen
 import com.muratgul.xt5tether.ui.theme.Xt5TetherTheme
 import com.muratgul.xt5tether.usb.UsbDeviceFinder
@@ -47,6 +48,22 @@ class MainActivity : ComponentActivity() {
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* best effort */ }
+
+    private var onLutPickedCallback: ((Lut3D?, String) -> Unit)? = null
+    private val cubeLutPickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri == null) return@registerForActivityResult
+            val result = runCatching {
+                contentResolver.openInputStream(uri)?.use { inp ->
+                    Lut3D.parseCube(inp, fallbackName = "Özel .cube LUT")
+                } ?: error("Dosya açılamadı")
+            }
+            result.onSuccess { lut ->
+                onLutPickedCallback?.invoke(lut, "Yüklendi: ${lut.name} (${lut.size}³)")
+            }.onFailure { err ->
+                onLutPickedCallback?.invoke(null, "LUT yüklenemedi: ${err.message}")
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -140,6 +157,10 @@ class MainActivity : ComponentActivity() {
                     onDismissCrashLogClick = {
                         CrashLogger.clearCrashLog(this)
                         crashLogFile = null
+                    },
+                    onImportCubeLut = { callback ->
+                        onLutPickedCallback = callback
+                        cubeLutPickerLauncher.launch(arrayOf("*/*"))
                     },
                     onToggleLiveView = { enabled -> TetherSessionStore.setLiveViewEnabled(enabled) },
                     onSimulatedShot = { mode -> TetherSessionStore.triggerSimulatedShot(mode) },

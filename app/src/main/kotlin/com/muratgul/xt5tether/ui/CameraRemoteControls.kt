@@ -54,6 +54,9 @@ import kotlinx.coroutines.delay
 @Composable
 fun CameraTelemetryPill(
     cameraState: CameraControlState,
+    shutterAngleLabel: String? = null,
+    activeLutLabel: String? = null,
+    anamorphicLabel: String? = null,
     modifier: Modifier = Modifier
 ) {
     var elapsedRecSec by remember(cameraState.isRecordingVideo, cameraState.recordingStartedAtMs) {
@@ -74,7 +77,10 @@ fun CameraTelemetryPill(
     val hasAny = cameraState.batteryPercent != null ||
         cameraState.remainingShots != null ||
         cameraState.freeSpaceMb != null ||
-        cameraState.isRecordingVideo
+        cameraState.isRecordingVideo ||
+        shutterAngleLabel != null ||
+        activeLutLabel != null ||
+        anamorphicLabel != null
     if (!hasAny) return
 
     Surface(
@@ -156,6 +162,33 @@ fun CameraTelemetryPill(
                         fontFamily = FontFamily.Monospace
                     )
                 }
+            }
+            if (shutterAngleLabel != null) {
+                Text(
+                    text = shutterAngleLabel,
+                    color = Color(0xFFFDE047),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            if (activeLutLabel != null) {
+                Text(
+                    text = "LUT:$activeLutLabel",
+                    color = Color(0xFFC084FC),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            if (anamorphicLabel != null) {
+                Text(
+                    text = anamorphicLabel,
+                    color = Color(0xFF38BDF8),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace
+                )
             }
         }
     }

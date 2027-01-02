@@ -134,9 +134,12 @@ import java.io.File
 enum class FrameGuideAspect(val label: String, val ratio: Float?) {
     NONE("", null),
     RATIO_16_9("16:9", 16f / 9f),
+    RATIO_9_16("9:16", 9f / 16f),
     RATIO_4_5("4:5", 4f / 5f),
     RATIO_1_1("1:1", 1f),
-    RATIO_235_1("2.35:1", 2.35f);
+    RATIO_185_1("1.85:1", 1.85f),
+    RATIO_235_1("2.35:1", 2.35f),
+    RATIO_239_1("2.39:1", 2.39f);
 
     fun next(): FrameGuideAspect {
         val all = entries
@@ -204,6 +207,7 @@ fun TetherScreen(
     crashLogFile: File?,
     onShareCrashLogClick: (File) -> Unit,
     onDismissCrashLogClick: () -> Unit,
+    onImportCubeLut: ((Lut3D?, String) -> Unit) -> Unit,
     onToggleLiveView: (Boolean) -> Unit,
     onSimulatedShot: (SimCaptureMode) -> Unit,
     onSharePhotoClick: (Uri) -> Unit,
@@ -242,6 +246,7 @@ fun TetherScreen(
             onSimulatedShot = onSimulatedShot,
             onSharePhotoClick = onSharePhotoClick,
             onShareLogClick = onShareLogClick,
+            onImportCubeLut = onImportCubeLut,
             onDisconnectClick = onDisconnectClick
         )
 
@@ -979,6 +984,7 @@ private fun ConnectedTetherView(
     onSimulatedShot: (SimCaptureMode) -> Unit,
     onSharePhotoClick: (Uri) -> Unit,
     onShareLogClick: (File) -> Unit,
+    onImportCubeLut: ((Lut3D?, String) -> Unit) -> Unit,
     onDisconnectClick: () -> Unit
 ) {
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -1007,6 +1013,11 @@ private fun ConnectedTetherView(
     var showHud by remember { mutableStateOf(true) }
     var showGrid by remember { mutableStateOf(false) }
     var touchFocusMode by remember { mutableStateOf(false) }
+    var cinemaConfig by remember { mutableStateOf(CinemaMonitorConfig()) }
+    var showCinemaToolsDialog by remember { mutableStateOf(false) }
+    var lutImportNotice by remember { mutableStateOf<String?>(null) }
+    var availableLuts by remember { mutableStateOf(Lut3D.builtInPresets()) }
+    var gradedLiveViewBmp by remember { mutableStateOf<Bitmap?>(null) }
     var frameGuide by remember { mutableStateOf(FrameGuideAspect.NONE) }
     var showHistogram by remember { mutableStateOf(false) }
     var showZebra by remember { mutableStateOf(false) }
@@ -1033,24 +1044,56 @@ private fun ConnectedTetherView(
         else state.photos.firstOrNull { it.baseName != selectedPhoto.baseName }
     }
 
-    // Analyze Live View frames off the main thread without cancelling in-flight work on high FPS
+    // Analyze Live View frames (and apply optional 3D LUT) off the main thread without cancelling in-flight work
     val latestLiveViewBmp by rememberUpdatedState(state.liveViewBitmap)
-    val anyOverlayActive = showHistogram || showZebra || showPeaking || showFalseColor
+    val effectiveScopeMode = when {
+        cinemaConfig.scopeMode != ScopeMode.NONE -> cinemaConfig.scopeMode
+        showHistogram -> ScopeMode.HISTOGRAM
+        else -> ScopeMode.NONE
+    }
+    val anyOverlayActive = effectiveScopeMode != ScopeMode.NONE || showZebra || showPeaking || showFalseColor || cinemaConfig.activeLut != null
     val isLiveViewVisible = selectedPhoto == null
-    LaunchedEffect(anyOverlayActive, isLiveViewVisible, showHistogram, showZebra, showPeaking, showFalseColor) {
+    LaunchedEffect(
+        anyOverlayActive,
+        isLiveViewVisible,
+        effectiveScopeMode,
+        showZebra,
+        showPeaking,
+        showFalseColor,
+        cinemaConfig
+    ) {
         if (!isLiveViewVisible || !anyOverlayActive) {
             lvAnalysis = null
+            gradedLiveViewBmp = null
             return@LaunchedEffect
         }
         snapshotFlow { latestLiveViewBmp }
             .conflate()
             .collect { bmp ->
-                lvAnalysis = if (bmp != null) {
-                    withContext(Dispatchers.Default) {
-                        LiveViewAnalyzer.analyze(bmp, showHistogram, showZebra, showPeaking, showFalseColor)
+                if (bmp != null) {
+                    val activeLut = cinemaConfig.activeLut
+                    val (analysisResult, gradedResult) = withContext(Dispatchers.Default) {
+                        val analysis = LiveViewAnalyzer.analyze(
+                            source = bmp,
+                            computeHistogram = effectiveScopeMode == ScopeMode.HISTOGRAM,
+                            computeZebra = showZebra,
+                            computePeaking = showPeaking,
+                            computeFalseColor = showFalseColor,
+                            computeWaveform = effectiveScopeMode == ScopeMode.WAVEFORM,
+                            computeParade = effectiveScopeMode == ScopeMode.RGB_PARADE,
+                            computeVectorscope = effectiveScopeMode == ScopeMode.VECTORSCOPE,
+                            zebraIrePercent = cinemaConfig.zebraIre,
+                            peakingThreshold = cinemaConfig.peakingThreshold,
+                            peakingColor = cinemaConfig.peakingColorArgb
+                        )
+                        val graded = activeLut?.applyToBitmap(bmp, cinemaConfig.lutIntensity)
+                        analysis to graded
                     }
+                    lvAnalysis = analysisResult
+                    gradedLiveViewBmp = gradedResult
                 } else {
-                    null
+                    lvAnalysis = null
+                    gradedLiveViewBmp = null
                 }
             }
     }
@@ -1168,7 +1211,8 @@ private fun ConnectedTetherView(
                 contentAlignment = Alignment.Center
             ) {
                 if (state.liveViewEnabled && lvBmp != null) {
-                    val scaleXSigned = if (mirrorLiveView) -lvZoomScale else lvZoomScale
+                    val displayBmp = gradedLiveViewBmp ?: lvBmp
+                    val scaleXSigned = (if (mirrorLiveView) -lvZoomScale else lvZoomScale) * cinemaConfig.anamorphicRatio
                     val zoomModifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer(
@@ -1184,7 +1228,7 @@ private fun ConnectedTetherView(
                     }
 
                     Image(
-                        bitmap = lvBmp.asImageBitmap(),
+                        bitmap = displayBmp.asImageBitmap(),
                         contentDescription = "Canlı Görüntü",
                         contentScale = ContentScale.Fit,
                         colorFilter = monoFilter,
@@ -1412,19 +1456,54 @@ private fun ConnectedTetherView(
                         )
                     }
 
-                    // Landscape Top-Center: Camera Battery / Card / REC Telemetry
-                    CameraTelemetryPill(
-                        cameraState = state.cameraState,
-                        modifier = Modifier.align(Alignment.TopCenter)
-                    )
+                    // Landscape Top-Center: Camera Battery / Card / REC / Shutter Angle / LUT Telemetry
+                    Row(
+                        modifier = Modifier.align(Alignment.TopCenter),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CameraTelemetryPill(
+                            cameraState = state.cameraState,
+                            shutterAngleLabel = if (cinemaConfig.showShutterAngle) {
+                                computeShutterAngleLabel(state.cameraState.shutter?.currentLabel, cinemaConfig.projectFps)
+                            } else null,
+                            activeLutLabel = cinemaConfig.activeLut?.name,
+                            anamorphicLabel = if (cinemaConfig.anamorphicRatio > 1.01f) "${cinemaConfig.anamorphicRatio}×" else null
+                        )
+                        Surface(
+                            color = Color(0xC80B0F14),
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(999.dp))
+                                .clickable { showCinemaToolsDialog = true }
+                        ) {
+                            Text(
+                                text = "LUT / Skop",
+                                color = Color(0xFF38BDF8),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
 
-                    // Landscape Bottom-Left: Histogram (live) + Simulator pills
+                    // Landscape Bottom-Left: Scope (live) + Simulator pills
                     Column(
                         modifier = Modifier.align(Alignment.BottomStart),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        if (activePhoto == null && showHistogram) {
-                            lvAnalysis?.let { HistogramCard(it.histogramBins, hud) }
+                        if (activePhoto == null && effectiveScopeMode != ScopeMode.NONE) {
+                            lvAnalysis?.let {
+                                ScopeOverlayCard(
+                                    scopeMode = effectiveScopeMode,
+                                    analysis = it,
+                                    onCycleScope = {
+                                        val next = effectiveScopeMode.next()
+                                        cinemaConfig = cinemaConfig.copy(scopeMode = next)
+                                        showHistogram = next == ScopeMode.HISTOGRAM
+                                    }
+                                )
+                            }
                         }
                         if (state.isSimulated) {
                             SimulatedShotPills(hud = hud, onSimulatedShot = onSimulatedShot)
@@ -1505,10 +1584,35 @@ private fun ConnectedTetherView(
                             )
                         }
 
-                        CameraTelemetryPill(
-                            cameraState = state.cameraState,
-                            modifier = Modifier.align(Alignment.Start)
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CameraTelemetryPill(
+                                cameraState = state.cameraState,
+                                shutterAngleLabel = if (cinemaConfig.showShutterAngle) {
+                                    computeShutterAngleLabel(state.cameraState.shutter?.currentLabel, cinemaConfig.projectFps)
+                                } else null,
+                                activeLutLabel = cinemaConfig.activeLut?.name,
+                                anamorphicLabel = if (cinemaConfig.anamorphicRatio > 1.01f) "${cinemaConfig.anamorphicRatio}×" else null
+                            )
+                            Surface(
+                                color = Color(0xC80B0F14),
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier
+                                    .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(999.dp))
+                                    .clickable { showCinemaToolsDialog = true }
+                            ) {
+                                Text(
+                                    text = "LUT / Skop",
+                                    color = Color(0xFF38BDF8),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
 
                         if (activePhoto == null) {
                             MonitorToolsPill(
@@ -1570,11 +1674,16 @@ private fun ConnectedTetherView(
                                 scale = zoomScale,
                                 hud = hud
                             )
-                        } else if (activePhoto == null && showHistogram) {
+                        } else if (activePhoto == null && effectiveScopeMode != ScopeMode.NONE) {
                             lvAnalysis?.let {
-                                HistogramCard(
-                                    bins = it.histogramBins,
-                                    hud = hud,
+                                ScopeOverlayCard(
+                                    scopeMode = effectiveScopeMode,
+                                    analysis = it,
+                                    onCycleScope = {
+                                        val next = effectiveScopeMode.next()
+                                        cinemaConfig = cinemaConfig.copy(scopeMode = next)
+                                        showHistogram = next == ScopeMode.HISTOGRAM
+                                    },
                                     modifier = Modifier.align(Alignment.Start)
                                 )
                             }
@@ -1654,6 +1763,28 @@ private fun ConnectedTetherView(
                     Text("İptal")
                 }
             }
+        )
+    }
+
+    if (showCinemaToolsDialog) {
+        CinemaToolsDialog(
+            config = cinemaConfig,
+            availableLuts = availableLuts,
+            lutImportNotice = lutImportNotice,
+            onConfigChange = { updated ->
+                cinemaConfig = updated
+                showHistogram = updated.scopeMode == ScopeMode.HISTOGRAM
+            },
+            onImportCubeClick = {
+                onImportCubeLut { imported, notice ->
+                    lutImportNotice = notice
+                    if (imported != null) {
+                        availableLuts = availableLuts.filterNot { it.name == imported.name } + imported
+                        cinemaConfig = cinemaConfig.copy(activeLut = imported)
+                    }
+                }
+            },
+            onDismiss = { showCinemaToolsDialog = false }
         )
     }
 
