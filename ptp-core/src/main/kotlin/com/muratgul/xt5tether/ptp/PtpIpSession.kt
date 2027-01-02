@@ -246,27 +246,65 @@ class PtpIpSession(
 
         val dataStream = ByteArrayOutputStream()
         var hasData = false
+        var expectedDataLen: Long? = null
         while (true) {
             val pkt = readCommandPacket(timeoutMs)
             when (pkt.type) {
                 PtpIpConstants.PKT_START_DATA -> {
+                    require(pkt.payload.size >= 12) { "START_DATA paketi çok kısa: ${pkt.payload.size}" }
+                    val buf = ByteBuffer.wrap(pkt.payload).order(ByteOrder.LITTLE_ENDIAN)
+                    val pktTxId = buf.int.toLong() and 0xFFFFFFFFL
+                    if (pktTxId != txId) {
+                        throw PtpIpException("PTP/IP START_DATA transaction ID uyuşmazlığı: beklenen=$txId, gelen=$pktTxId")
+                    }
+                    val totalLen = buf.long
+                    if (totalLen < 0L || totalLen > MAX_PACKET_BYTES.toLong()) {
+                        throw PtpIpException("Geçersiz PTP/IP START_DATA boyutu: $totalLen")
+                    }
+                    expectedDataLen = totalLen
                     hasData = true
                 }
                 PtpIpConstants.PKT_DATA -> {
-                    if (pkt.payload.size > 4) {
-                        dataStream.write(pkt.payload, 4, pkt.payload.size - 4)
+                    require(pkt.payload.size >= 4) { "DATA paketi çok kısa: ${pkt.payload.size}" }
+                    val pktTxId = ByteBuffer.wrap(pkt.payload, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                    if (pktTxId != txId) {
+                        throw PtpIpException("PTP/IP DATA transaction ID uyuşmazlığı: beklenen=$txId, gelen=$pktTxId")
+                    }
+                    val chunkLen = pkt.payload.size - 4
+                    if (dataStream.size().toLong() + chunkLen > MAX_PACKET_BYTES.toLong()) {
+                        throw PtpIpException("PTP/IP veri akışı üst sınırı aşıldı (>$MAX_PACKET_BYTES B)")
+                    }
+                    if (chunkLen > 0) {
+                        dataStream.write(pkt.payload, 4, chunkLen)
                     }
                     hasData = true
                 }
                 PtpIpConstants.PKT_END_DATA -> {
-                    if (pkt.payload.size > 4) {
-                        dataStream.write(pkt.payload, 4, pkt.payload.size - 4)
+                    require(pkt.payload.size >= 4) { "END_DATA paketi çok kısa: ${pkt.payload.size}" }
+                    val pktTxId = ByteBuffer.wrap(pkt.payload, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                    if (pktTxId != txId) {
+                        throw PtpIpException("PTP/IP END_DATA transaction ID uyuşmazlığı: beklenen=$txId, gelen=$pktTxId")
+                    }
+                    val chunkLen = pkt.payload.size - 4
+                    if (dataStream.size().toLong() + chunkLen > MAX_PACKET_BYTES.toLong()) {
+                        throw PtpIpException("PTP/IP veri akışı üst sınırı aşıldı (>$MAX_PACKET_BYTES B)")
+                    }
+                    if (chunkLen > 0) {
+                        dataStream.write(pkt.payload, 4, chunkLen)
+                    }
+                    val expected = expectedDataLen
+                    if (expected != null && expected > 0L && dataStream.size().toLong() != expected) {
+                        throw PtpIpException("PTP/IP veri boyutu uyuşmazlığı: beklenen=$expected, gelen=${dataStream.size()}")
                     }
                     hasData = true
                 }
                 PtpIpConstants.PKT_CMD_RESPONSE -> {
                     val data = if (hasData) dataStream.toByteArray() else null
-                    return@withLock PtpIpCodec.decodeCmdResponse(pkt.payload, data)
+                    val resp = PtpIpCodec.decodeCmdResponse(pkt.payload, data)
+                    if (resp.transactionId != txId) {
+                        throw PtpIpException("PTP/IP CMD_RESPONSE transaction ID uyuşmazlığı: beklenen=$txId, gelen=${resp.transactionId}")
+                    }
+                    return@withLock resp
                 }
                 else -> {
                     throw PtpIpException(
@@ -300,9 +338,15 @@ class PtpIpSession(
         val buf = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
         val totalLen = buf.int
         val type = buf.int
-        require(totalLen >= 8) { "Geçersiz PTP/IP paket uzunluğu: $totalLen" }
+        require(totalLen in 8..MAX_PACKET_BYTES) {
+            "Geçersiz PTP/IP paket uzunluğu: $totalLen (max=$MAX_PACKET_BYTES)"
+        }
         val bodyLen = totalLen - 8
         val payload = if (bodyLen > 0) readBody(bodyLen) else ByteArray(0)
         return PtpIpPacket(type = type, payload = payload)
+    }
+
+    companion object {
+        const val MAX_PACKET_BYTES = 160 * 1024 * 1024
     }
 }

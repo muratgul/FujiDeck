@@ -28,8 +28,8 @@ object WifiCameraDiscovery {
         port: Int = 15740,
         preferredHost: String? = null
     ): List<DiscoveredWifiEndpoint> = withContext(Dispatchers.IO) {
-        val wifiNet = AndroidPtpIpTransport.findWifiNetwork(context)
-        val factory: SocketFactory = wifiNet?.socketFactory ?: SocketFactory.getDefault()
+        val wifiNet = AndroidPtpIpTransport.findWifiNetwork(context) ?: return@withContext emptyList()
+        val factory: SocketFactory = wifiNet.socketFactory
 
         val candidates = linkedMapOf<String, String>()
         if (!preferredHost.isNullOrBlank()) {

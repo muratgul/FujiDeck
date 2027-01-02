@@ -128,4 +128,74 @@ class PtpIpSessionTest {
         }
         assertTrue(threw)
     }
+
+    @Test
+    fun `oversized PTP-IP packet length is rejected without OOM`() = runTest {
+        val transport = FakePtpIpTransport()
+        // Raw header claiming > MAX_PACKET_BYTES
+        val badHeader = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(PtpIpSession.MAX_PACKET_BYTES + 4096)
+            .putInt(PtpIpConstants.PKT_DATA)
+            .array()
+        // Inject raw bytes directly via custom transport
+        val raw = object : PtpIpTransport {
+            override suspend fun connect(host: String, port: Int, timeoutMs: Int) = Unit
+            override suspend fun writeCommand(bytes: ByteArray, timeoutMs: Int) = Unit
+            override suspend fun readCommandExact(length: Int, timeoutMs: Int): ByteArray = badHeader.copyOf(length)
+            override suspend fun writeEvent(bytes: ByteArray, timeoutMs: Int) = Unit
+            override suspend fun readEventExact(length: Int, timeoutMs: Int): ByteArray = ByteArray(length)
+            override fun close() = Unit
+        }
+        val session = PtpIpSession(raw)
+        var threw = false
+        try {
+            session.transact(PtpConstants.OP_GET_DEVICE_INFO)
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue(threw)
+    }
+
+    @Test
+    fun `mismatched transactionId in CMD_RESPONSE throws PtpIpException`() = runTest {
+        val transport = FakePtpIpTransport()
+        val respPayload = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(PtpConstants.RESP_OK.toShort())
+            .putInt(777) // expected 1
+            .array()
+        transport.enqueueCommandPacket(PtpIpConstants.PKT_CMD_RESPONSE, respPayload)
+
+        val session = PtpIpSession(transport)
+        var threw = false
+        try {
+            session.openSession()
+        } catch (e: PtpIpException) {
+            threw = e.message.orEmpty().contains("transaction ID")
+        }
+        assertTrue(threw)
+    }
+
+    @Test
+    fun `START_DATA length mismatch throws PtpIpException`() = runTest {
+        val transport = FakePtpIpTransport()
+        val startPayload = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(1)
+            .putLong(100L) // claims 100 bytes
+            .array()
+        val endPayload = ByteBuffer.allocate(4 + 3).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(1)
+            .put(byteArrayOf(1, 2, 3)) // only 3 bytes
+            .array()
+        transport.enqueueCommandPacket(PtpIpConstants.PKT_START_DATA, startPayload)
+        transport.enqueueCommandPacket(PtpIpConstants.PKT_END_DATA, endPayload)
+
+        val session = PtpIpSession(transport)
+        var threw = false
+        try {
+            session.transact(PtpConstants.OP_GET_DEVICE_INFO)
+        } catch (e: PtpIpException) {
+            threw = e.message.orEmpty().contains("boyutu uyuşmazlığı")
+        }
+        assertTrue(threw)
+    }
 }

@@ -43,11 +43,15 @@ object WifiDiscoveryRunner {
             )
             runCatching { fuji.close() }
 
+            val isFujifilm = discovery.deviceInfo.manufacturer.contains("FUJI", ignoreCase = true) ||
+                discovery.deviceInfo.vendorExtensionDesc.contains("Fuji", ignoreCase = true)
+
             val report = buildString {
                 appendLine("=== X-T5 Wi-Fi PTP/IP Keşif Raporu ===")
                 appendLine("Zaman: $timestamp")
                 appendLine("Hedef: $host:$port")
                 appendLine("Ağ: ${transport.boundWifiSummary}")
+                appendLine("Üretici Doğrulaması: ${if (isFujifilm) "FUJIFILM doğrulandı" else "UYARI: Fujifilm değil (${discovery.deviceInfo.manufacturer})"}")
                 appendLine("Kamera Adı (ACK): ${handshake.cameraName.ifBlank { "(boş)" }}")
                 appendLine("Bağlantı No: ${handshake.connectionNumber}")
                 appendLine("Kamera GUID: ${handshake.cameraGuidHex}")
@@ -59,8 +63,12 @@ object WifiDiscoveryRunner {
             }
             val file = DiscoveryLogger.saveLog(context, report)
             WifiDiscoveryOutcome(
-                success = true,
-                summary = "Wi-Fi keşfi başarılı: ${discovery.deviceInfo.model} (${discovery.deviceInfo.deviceVersion})",
+                success = isFujifilm,
+                summary = if (isFujifilm) {
+                    "Wi-Fi keşfi başarılı: ${discovery.deviceInfo.model} (${discovery.deviceInfo.deviceVersion})"
+                } else {
+                    "UYARI: Bağlanılan cihaz Fujifilm değil (${discovery.deviceInfo.manufacturer} ${discovery.deviceInfo.model})."
+                },
                 reportText = report,
                 logFile = file
             )
