@@ -1489,11 +1489,9 @@ private fun ConnectedTetherView(
                             .weight(1f)
                             .fillMaxWidth()
                     ) {
-                        // Left Rail: Monitor or Photo Review tools (vertically scrollable if compact height)
+                        // Left Rail: Monitor or Photo Review tools (already vertically scrollable internally)
                         Box(
-                            modifier = Modifier
-                                .align(Alignment.CenterStart)
-                                .verticalScroll(rememberScrollState())
+                            modifier = Modifier.align(Alignment.CenterStart)
                         ) {
                             if (activePhoto == null) {
                                 MonitorToolsPill(
