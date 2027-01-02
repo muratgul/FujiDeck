@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import com.muratgul.xt5tether.ptp.DevicePropDesc
 import com.muratgul.xt5tether.ptp.ObjectInfo
 import com.muratgul.xt5tether.ptp.PtpConstants
 import com.muratgul.xt5tether.ptp.PtpContainer
@@ -35,13 +36,33 @@ class SimulatedFujiTransport : PtpTransport {
     private val responseQueue = ArrayDeque<ByteArray>()
     private val deviceInfoPayload = buildSampleDeviceInfo()
     private val storageIdsPayload = encodeUint32Array(
-        listOf(PtpConstants.FUJI_STILL_STORE, PtpConstants.FUJI_LIVE_STORE)
+        listOf(0x00010001L, PtpConstants.FUJI_STILL_STORE, PtpConstants.FUJI_LIVE_STORE)
     )
-    private val propValues = mapOf(
-        PtpConstants.PROP_PRIORITY_MODE to byteArrayOf(0x01, 0x00),
-        PtpConstants.PROP_CURRENT_STATE to byteArrayOf(0x00, 0x00),
-        PtpConstants.PROP_MEDIA_RECORD to byteArrayOf(0x01, 0x00)
+    private data class SimProp(
+        val dataType: Int,
+        var current: Long,
+        val allowed: List<Long>,
+        val writable: Boolean = true
     )
+
+    private val simProps = linkedMapOf(
+        PtpConstants.PROP_BATTERY_LEVEL to SimProp(DevicePropDesc.TYPE_UINT8, 87L, emptyList(), writable = false),
+        PtpConstants.PROP_F_NUMBER to SimProp(DevicePropDesc.TYPE_UINT16, 200L, listOf(120L, 140L, 200L, 280L, 400L, 560L, 800L, 1100L, 1600L)),
+        PtpConstants.PROP_EXPOSURE_TIME to SimProp(DevicePropDesc.TYPE_UINT32, 40L, listOf(1L, 2L, 5L, 10L, 20L, 40L, 80L, 166L, 333L, 1000L, 10000L)),
+        PtpConstants.PROP_EXPOSURE_INDEX to SimProp(DevicePropDesc.TYPE_UINT16, 320L, listOf(125L, 160L, 320L, 400L, 800L, 1600L, 3200L, 6400L, 12800L)),
+        PtpConstants.PROP_EXPOSURE_BIAS to SimProp(DevicePropDesc.TYPE_INT16, 0L, listOf(-2000L, -1333L, -1000L, -667L, -333L, 0L, 333L, 667L, 1000L, 1333L, 2000L)),
+        PtpConstants.PROP_WHITE_BALANCE to SimProp(DevicePropDesc.TYPE_UINT16, 0x0002L, listOf(0x0002L, 0x0004L, 0x0005L, 0x0006L, 0x8006L, 0x800AL)),
+        PtpConstants.PROP_COLOR_TEMPERATURE to SimProp(DevicePropDesc.TYPE_UINT16, 5600L, listOf(2500L, 3200L, 4000L, 4800L, 5200L, 5600L, 6500L, 7500L, 9000L)),
+        PtpConstants.PROP_FILM_SIMULATION to SimProp(DevicePropDesc.TYPE_UINT16, 0x000BL, listOf(0x0001L, 0x0002L, 0x0003L, 0x0004L, 0x0005L, 0x0007L, 0x000BL, 0x000CL, 0x000EL, 0x0010L, 0x0011L)),
+        PtpConstants.PROP_FUJI_FACE_EYE_AF to SimProp(DevicePropDesc.TYPE_UINT16, 1L, listOf(0L, 1L)),
+        PtpConstants.PROP_FUJI_FOCUS_AREA to SimProp(DevicePropDesc.TYPE_UINT16, 0x0705L, emptyList()),
+        PtpConstants.PROP_FUJI_MOVIE_RECORD to SimProp(DevicePropDesc.TYPE_UINT16, 0L, listOf(0L, 1L)),
+        PtpConstants.PROP_PRIORITY_MODE to SimProp(DevicePropDesc.TYPE_UINT16, 1L, listOf(1L, 2L)),
+        PtpConstants.PROP_CURRENT_STATE to SimProp(DevicePropDesc.TYPE_UINT16, 0L, emptyList(), writable = false),
+        PtpConstants.PROP_MEDIA_RECORD to SimProp(DevicePropDesc.TYPE_UINT16, 1L, listOf(1L, 2L))
+    )
+    private var pendingSetPropCode: Int? = null
+    private var pendingSetPropTxId: Long = 0L
 
     private val stillStore = ConcurrentHashMap<Long, Pair<ObjectInfo, ByteArray>>()
     private val nextHandle = AtomicLong(0x00000100L)
@@ -123,8 +144,23 @@ class SimulatedFujiTransport : PtpTransport {
     override suspend fun writeBulk(data: ByteArray, timeoutMs: Int) {
         delay(12)
         val cmd = PtpPacket.decode(data)
-        if (cmd.type == PtpConstants.CONTAINER_COMMAND) {
-            handleCommand(cmd)
+        when (cmd.type) {
+            PtpConstants.CONTAINER_COMMAND -> handleCommand(cmd)
+            PtpConstants.CONTAINER_DATA -> handleIncomingData(cmd)
+        }
+    }
+
+    private fun handleIncomingData(dataContainer: PtpContainer) {
+        val propCode = pendingSetPropCode ?: return
+        pendingSetPropCode = null
+        val prop = simProps[propCode]
+        if (prop != null && dataContainer.payload.isNotEmpty()) {
+            prop.current = runCatching {
+                DevicePropDesc.decodeRawValue(dataContainer.payload, prop.dataType)
+            }.getOrDefault(prop.current)
+            enqueueResponse(PtpConstants.RESP_OK, pendingSetPropTxId)
+        } else {
+            enqueueResponse(PtpConstants.RESP_DEVICE_PROP_NOT_SUPPORTED, pendingSetPropTxId)
         }
     }
 
@@ -159,15 +195,49 @@ class SimulatedFujiTransport : PtpTransport {
                 enqueueResponse(PtpConstants.RESP_OK, cmd.transactionId)
             }
 
+            PtpConstants.OP_GET_STORAGE_INFO -> {
+                val buf = ByteBuffer.allocate(26).order(ByteOrder.LITTLE_ENDIAN)
+                buf.putShort(3) // Removable RAM (SD card)
+                buf.putShort(2) // DCF
+                buf.putShort(0) // Read-Write
+                buf.putLong(128L * 1024L * 1024L * 1024L)
+                buf.putLong(84L * 1024L * 1024L * 1024L)
+                buf.putInt((1840 - shotSeq.get()).coerceAtLeast(0))
+                enqueueData(cmd.code, cmd.transactionId, buf.array())
+                enqueueResponse(PtpConstants.RESP_OK, cmd.transactionId)
+            }
+
+            PtpConstants.OP_GET_DEVICE_PROP_DESC -> {
+                val propCode = params.firstOrNull()?.toInt() ?: 0
+                val prop = simProps[propCode]
+                if (prop != null) {
+                    enqueueData(cmd.code, cmd.transactionId, encodePropDesc(propCode, prop))
+                    enqueueResponse(PtpConstants.RESP_OK, cmd.transactionId)
+                } else {
+                    enqueueResponse(PtpConstants.RESP_DEVICE_PROP_NOT_SUPPORTED, cmd.transactionId)
+                }
+            }
+
             PtpConstants.OP_GET_DEVICE_PROP_VALUE -> {
                 val propCode = params.firstOrNull()?.toInt() ?: 0
-                val payload = propValues[propCode]
-                if (payload != null) {
+                val prop = simProps[propCode]
+                if (prop != null) {
+                    val payload = DevicePropDesc.encodeValue(prop.dataType, prop.current)
                     enqueueData(cmd.code, cmd.transactionId, payload)
                     enqueueResponse(PtpConstants.RESP_OK, cmd.transactionId)
                 } else {
                     enqueueResponse(PtpConstants.RESP_DEVICE_PROP_NOT_SUPPORTED, cmd.transactionId)
                 }
+            }
+
+            PtpConstants.OP_SET_DEVICE_PROP_VALUE -> {
+                pendingSetPropCode = params.firstOrNull()?.toInt()
+                pendingSetPropTxId = cmd.transactionId
+            }
+
+            PtpConstants.OP_INITIATE_CAPTURE -> {
+                triggerSimulatedCapture(SimCaptureMode.JPEG)
+                enqueueResponse(PtpConstants.RESP_OK, cmd.transactionId)
             }
 
             PtpConstants.OP_INITIATE_OPEN_CAPTURE -> {
@@ -249,6 +319,24 @@ class SimulatedFujiTransport : PtpTransport {
 
             else -> enqueueResponse(PtpConstants.RESP_OPERATION_NOT_SUPPORTED, cmd.transactionId)
         }
+    }
+
+    private fun encodePropDesc(propCode: Int, prop: SimProp): ByteArray {
+        val out = ByteArrayOutputStream()
+        fun u16(v: Int) = out.write(ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(v.toShort()).array())
+        u16(propCode)
+        u16(prop.dataType)
+        out.write(if (prop.writable) 1 else 0)
+        out.write(DevicePropDesc.encodeValue(prop.dataType, prop.allowed.firstOrNull() ?: prop.current))
+        out.write(DevicePropDesc.encodeValue(prop.dataType, prop.current))
+        if (prop.allowed.isNotEmpty()) {
+            out.write(DevicePropDesc.FORM_ENUM)
+            u16(prop.allowed.size)
+            prop.allowed.forEach { out.write(DevicePropDesc.encodeValue(prop.dataType, it)) }
+        } else {
+            out.write(DevicePropDesc.FORM_NONE)
+        }
+        return out.toByteArray()
     }
 
     private fun enqueueData(opCode: Int, txId: Long, data: ByteArray) {
@@ -422,10 +510,12 @@ class SimulatedFujiTransport : PtpTransport {
                     PtpConstants.OP_OPEN_SESSION,
                     PtpConstants.OP_CLOSE_SESSION,
                     PtpConstants.OP_GET_STORAGE_IDS,
+                    PtpConstants.OP_GET_STORAGE_INFO,
                     PtpConstants.OP_GET_OBJECT_HANDLES,
                     PtpConstants.OP_GET_OBJECT_INFO,
                     PtpConstants.OP_GET_OBJECT,
                     PtpConstants.OP_DELETE_OBJECT,
+                    PtpConstants.OP_INITIATE_CAPTURE,
                     PtpConstants.OP_GET_DEVICE_PROP_DESC,
                     PtpConstants.OP_GET_DEVICE_PROP_VALUE,
                     PtpConstants.OP_SET_DEVICE_PROP_VALUE,
@@ -443,6 +533,17 @@ class SimulatedFujiTransport : PtpTransport {
             )
             putU16Array(
                 listOf(
+                    PtpConstants.PROP_BATTERY_LEVEL,
+                    PtpConstants.PROP_F_NUMBER,
+                    PtpConstants.PROP_EXPOSURE_TIME,
+                    PtpConstants.PROP_EXPOSURE_INDEX,
+                    PtpConstants.PROP_EXPOSURE_BIAS,
+                    PtpConstants.PROP_WHITE_BALANCE,
+                    PtpConstants.PROP_COLOR_TEMPERATURE,
+                    PtpConstants.PROP_FILM_SIMULATION,
+                    PtpConstants.PROP_FUJI_FACE_EYE_AF,
+                    PtpConstants.PROP_FUJI_FOCUS_AREA,
+                    PtpConstants.PROP_FUJI_MOVIE_RECORD,
                     PtpConstants.PROP_PRIORITY_MODE,
                     PtpConstants.PROP_RELEASE_GESTURE,
                     PtpConstants.PROP_AF_STATUS,

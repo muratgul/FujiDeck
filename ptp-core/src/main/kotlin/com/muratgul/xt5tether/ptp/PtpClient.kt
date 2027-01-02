@@ -8,8 +8,12 @@ interface PtpClient {
     suspend fun closeSession()
     suspend fun getDeviceInfo(): DeviceInfo
     suspend fun getStorageIds(): List<Long>
+    suspend fun getStorageInfo(storageId: Long): StorageInfo
+    suspend fun getDevicePropDesc(propCode: Int): DevicePropDesc
     suspend fun getDevicePropValueRaw(propCode: Int): ByteArray
+    suspend fun setDevicePropValueRaw(propCode: Int, payload: ByteArray)
     suspend fun setDevicePropValueUint16(propCode: Int, value: Int)
+    suspend fun initiateCapture(storageId: Long = 0L, objectFormat: Long = 0L)
     suspend fun getObjectHandles(
         storageId: Long,
         objectFormat: Long = 0L,

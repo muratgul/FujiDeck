@@ -23,6 +23,9 @@ import com.muratgul.xt5tether.data.CapturedPhoto
 import com.muratgul.xt5tether.data.MediaStorePhotoRepository
 import com.muratgul.xt5tether.data.SavePhotoResult
 import com.muratgul.xt5tether.discovery.DiscoveryLogger
+import com.muratgul.xt5tether.ptp.CameraControlState
+import com.muratgul.xt5tether.ptp.CameraPropState
+import com.muratgul.xt5tether.ptp.FujiCameraController
 import com.muratgul.xt5tether.ptp.FujiDiscoveryResult
 import com.muratgul.xt5tether.ptp.FujiSession
 import com.muratgul.xt5tether.ptp.FujiTetherEngine
@@ -41,6 +44,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -52,6 +56,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.IOException
 import java.time.Instant
+
+sealed interface CameraRemoteCommand {
+    data class SetProperty(val prop: CameraPropState, val value: Long) : CameraRemoteCommand
+    data object TriggerShutter : CameraRemoteCommand
+    data object ToggleVideoRecord : CameraRemoteCommand
+    data class TouchToFocus(val normX: Float, val normY: Float) : CameraRemoteCommand
+    data class SetFaceEyeAf(val enabled: Boolean) : CameraRemoteCommand
+}
 
 sealed interface TetherUiState {
     data class Disconnected(
@@ -72,7 +84,8 @@ sealed interface TetherUiState {
         val photos: List<CapturedPhoto> = emptyList(),
         val latestShotEventId: Long = 0L,
         val latestShot: CapturedPhoto? = null,
-        val statusNote: String = "Hazır"
+        val statusNote: String = "Hazır",
+        val cameraState: CameraControlState = CameraControlState()
     ) : TetherUiState
 
     data class Error(val message: String, val detail: String? = null) : TetherUiState
@@ -85,6 +98,11 @@ object TetherSessionStore {
     internal var liveViewRequested = MutableStateFlow(true)
     internal var simulatedTransportRef: SimulatedFujiTransport? = null
     internal var photoRepoRef: MediaStorePhotoRepository? = null
+    internal val remoteCommands = Channel<CameraRemoteCommand>(Channel.BUFFERED)
+
+    fun sendCameraCommand(command: CameraRemoteCommand) {
+        remoteCommands.trySend(command)
+    }
 
     internal fun update(newState: TetherUiState) {
         _state.value = newState
@@ -346,6 +364,12 @@ class TetherForegroundService : Service() {
 
         startForegroundWithStatus("Bağlı: ${discovery.deviceInfo.model}", isSimulated = isSimulated)
         TetherSessionStore.liveViewRequested.value = true
+        val controller = FujiCameraController(ptpSession, discovery.deviceInfo, discovery.storageIds)
+        var currentCameraState = runCatching { controller.refreshFullState() }.getOrDefault(CameraControlState())
+
+        // Drain stale commands from any previous session
+        while (TetherSessionStore.remoteCommands.tryReceive().isSuccess) { /* discard */ }
+
         TetherSessionStore.update(
             TetherUiState.Connected(
                 discovery = discovery,
@@ -353,7 +377,8 @@ class TetherForegroundService : Service() {
                 fullLogText = fullLog,
                 logFile = logFile,
                 isSimulated = isSimulated,
-                photos = photoRepo.photos.value
+                photos = photoRepo.photos.value,
+                cameraState = currentCameraState
             )
         )
 
@@ -414,9 +439,91 @@ class TetherForegroundService : Service() {
         )
         activeEngine = engine
 
+        var lastPropSyncMs = android.os.SystemClock.elapsedRealtime()
         try {
             while (isActive) {
+                // 1. Execute queued remote control commands serialized on the same PTP session
+                while (true) {
+                    val cmd = TetherSessionStore.remoteCommands.tryReceive().getOrNull() ?: break
+                    when (cmd) {
+                        is CameraRemoteCommand.SetProperty -> {
+                            val ok = controller.setProperty(cmd.prop, cmd.value)
+                            if (ok) {
+                                currentCameraState = runCatching { controller.pollQuickState(currentCameraState) }
+                                    .getOrDefault(currentCameraState)
+                                TetherSessionStore.updateConnected { it.copy(cameraState = currentCameraState) }
+                            } else {
+                                TetherSessionStore.updateConnected {
+                                    it.copy(statusNote = "Ayar kamerada değiştirilemedi (${PtpConstants.propertyName(cmd.prop.propCode)})")
+                                }
+                            }
+                        }
+                        CameraRemoteCommand.TriggerShutter -> {
+                            val ok = controller.triggerShutter()
+                            TetherSessionStore.updateConnected {
+                                it.copy(statusNote = if (ok) "Uzaktan deklanşör tetiklendi" else "Deklanşör tetiklenemedi")
+                            }
+                        }
+                        CameraRemoteCommand.ToggleVideoRecord -> {
+                            val wasRec = currentCameraState.isRecordingVideo
+                            val ok = controller.toggleVideoRecording(wasRec)
+                            if (ok) {
+                                currentCameraState = currentCameraState.copy(
+                                    isRecordingVideo = !wasRec,
+                                    recordingStartedAtMs = if (!wasRec) System.currentTimeMillis() else null
+                                )
+                                TetherSessionStore.updateConnected {
+                                    it.copy(
+                                        cameraState = currentCameraState,
+                                        statusNote = if (!wasRec) "Video kaydı başlatıldı" else "Video kaydı durduruldu"
+                                    )
+                                }
+                            } else {
+                                TetherSessionStore.updateConnected {
+                                    it.copy(statusNote = "Video kaydı başlatılamadı (makine video modunda olmayabilir)")
+                                }
+                            }
+                        }
+                        is CameraRemoteCommand.TouchToFocus -> {
+                            val ok = controller.touchToFocus(cmd.normX, cmd.normY)
+                            currentCameraState = currentCameraState.copy(
+                                afTargetX = cmd.normX,
+                                afTargetY = cmd.normY,
+                                afLocked = ok
+                            )
+                            TetherSessionStore.updateConnected {
+                                it.copy(
+                                    cameraState = currentCameraState,
+                                    statusNote = if (ok) "AF noktası güncellendi" else "AF noktası kamerada desteklenmiyor"
+                                )
+                            }
+                        }
+                        is CameraRemoteCommand.SetFaceEyeAf -> {
+                            val ok = controller.setFaceEyeAf(cmd.enabled)
+                            if (ok) {
+                                currentCameraState = currentCameraState.copy(faceEyeAfEnabled = cmd.enabled)
+                                TetherSessionStore.updateConnected {
+                                    it.copy(
+                                        cameraState = currentCameraState,
+                                        statusNote = if (cmd.enabled) "Yüz/Göz AF açık" else "Yüz/Göz AF kapalı"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Run still capture & live view step
                 engine.step(liveViewEnabled = TetherSessionStore.liveViewRequested.value)
+
+                // 3. Periodic lightweight sync for physical camera dials & battery/card status
+                val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                if (nowElapsed - lastPropSyncMs >= 1500L) {
+                    lastPropSyncMs = nowElapsed
+                    currentCameraState = runCatching { controller.pollQuickState(currentCameraState) }
+                        .getOrDefault(currentCameraState)
+                    TetherSessionStore.updateConnected { it.copy(cameraState = currentCameraState) }
+                }
             }
         } finally {
             withContext(NonCancellable) {

@@ -70,7 +70,24 @@ object PtpConstants {
     const val FUJI_LIVE_STORE = 0x10000002L
     const val FUJI_LIVE_VIEW_HANDLE = 0x80000001L
 
+    // Standard PTP Device Properties
+    const val PROP_BATTERY_LEVEL = 0x5001
+    const val PROP_WHITE_BALANCE = 0x5005
+    const val PROP_F_NUMBER = 0x5007
+    const val PROP_FOCAL_LENGTH = 0x5008
+    const val PROP_EXPOSURE_TIME = 0x500D
+    const val PROP_EXPOSURE_INDEX = 0x500F
+    const val PROP_EXPOSURE_BIAS = 0x5010
+
     // Fujifilm Vendor Properties
+    const val PROP_FILM_SIMULATION = 0xD001
+    const val PROP_IMAGE_QUALITY = 0xD002
+    const val PROP_FUJI_EXPOSURE_TIME = 0xD00F
+    const val PROP_COLOR_TEMPERATURE = 0xD017
+    const val PROP_FUJI_ISO = 0xD02A
+    const val PROP_FUJI_EXPOSURE_BIAS = 0x5015
+    const val PROP_FUJI_FACE_EYE_AF = 0xD112
+    const val PROP_FUJI_FOCUS_AREA = 0xD17C
     const val PROP_PRIORITY_MODE = 0xD207
     const val PRIORITY_CAMERA = 0x0001
     const val PRIORITY_HOST = 0x0002
@@ -79,6 +96,7 @@ object PtpConstants {
     const val PROP_AF_STATUS = 0xD209
     const val PROP_MEDIA_RECORD = 0xD20C
     const val PROP_CURRENT_STATE = 0xD212
+    const val PROP_FUJI_MOVIE_RECORD = 0xD220
 
     fun hex16(code: Int): String = "0x%04X".format(code and 0xFFFF)
     fun hex32(value: Long): String = "0x%08X".format(value and 0xFFFFFFFFL)
@@ -132,15 +150,27 @@ object PtpConstants {
     }
 
     fun propertyName(code: Int): String = when (code and 0xFFFF) {
-        0x5001 -> "BatteryLevel"
-        0x5015 -> "ExposureBiasCompensation"
-        0xD001 -> "FilmSimulation"
-        0xD002 -> "ImageQuality"
-        0xD207 -> "PriorityMode"
-        0xD208 -> "ReleaseGesture"
-        0xD209 -> "AFStatus"
-        0xD20C -> "MediaRecord"
-        0xD212 -> "CurrentState/GetBufferCapacity3"
+        PROP_BATTERY_LEVEL -> "BatteryLevel"
+        PROP_WHITE_BALANCE -> "WhiteBalance"
+        PROP_F_NUMBER -> "FNumber"
+        PROP_FOCAL_LENGTH -> "FocalLength"
+        PROP_EXPOSURE_TIME -> "ExposureTime"
+        PROP_EXPOSURE_INDEX -> "ExposureIndex(ISO)"
+        PROP_EXPOSURE_BIAS -> "ExposureBiasCompensation"
+        PROP_FUJI_EXPOSURE_BIAS -> "FujiExposureBias"
+        PROP_FILM_SIMULATION -> "FilmSimulation"
+        PROP_IMAGE_QUALITY -> "ImageQuality"
+        PROP_FUJI_EXPOSURE_TIME -> "FujiExposureTime"
+        PROP_COLOR_TEMPERATURE -> "ColorTemperature(Kelvin)"
+        PROP_FUJI_ISO -> "FujiISO"
+        PROP_FUJI_FACE_EYE_AF -> "FaceEyeAF"
+        PROP_FUJI_FOCUS_AREA -> "FocusArea"
+        PROP_PRIORITY_MODE -> "PriorityMode"
+        PROP_RELEASE_GESTURE -> "ReleaseGesture"
+        PROP_AF_STATUS -> "AFStatus"
+        PROP_MEDIA_RECORD -> "MediaRecord"
+        PROP_CURRENT_STATE -> "CurrentState/GetBufferCapacity3"
+        PROP_FUJI_MOVIE_RECORD -> "MovieRecord"
         else -> "Prop"
     }
 }

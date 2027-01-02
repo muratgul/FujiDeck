@@ -143,14 +143,46 @@ class PtpIpSession(
         return PtpByteReader(data).readUint32Array()
     }
 
+    override suspend fun getStorageInfo(storageId: Long): StorageInfo {
+        val resp = transactWithBusyRetry(PtpConstants.OP_GET_STORAGE_INFO, listOf(storageId))
+        val data = resp.data ?: throw PtpException(
+            PtpConstants.RESP_GENERAL_ERROR,
+            PtpConstants.OP_GET_STORAGE_INFO,
+            "Missing StorageInfo payload"
+        )
+        return StorageInfo.parse(data)
+    }
+
+    override suspend fun getDevicePropDesc(propCode: Int): DevicePropDesc {
+        val resp = transactWithBusyRetry(PtpConstants.OP_GET_DEVICE_PROP_DESC, listOf(propCode.toLong() and 0xFFFFL))
+        val data = resp.data ?: throw PtpException(
+            PtpConstants.RESP_GENERAL_ERROR,
+            PtpConstants.OP_GET_DEVICE_PROP_DESC,
+            "Missing DevicePropDesc payload for ${PtpConstants.hex16(propCode)}"
+        )
+        return DevicePropDesc.parse(data)
+    }
+
     override suspend fun getDevicePropValueRaw(propCode: Int): ByteArray {
         val resp = transact(PtpConstants.OP_GET_DEVICE_PROP_VALUE, listOf(propCode.toLong() and 0xFFFFL))
         return resp.data ?: ByteArray(0)
     }
 
+    override suspend fun setDevicePropValueRaw(propCode: Int, payload: ByteArray) {
+        transactWithBusyRetry(
+            PtpConstants.OP_SET_DEVICE_PROP_VALUE,
+            listOf(propCode.toLong() and 0xFFFFL),
+            outgoingData = payload
+        )
+    }
+
     override suspend fun setDevicePropValueUint16(propCode: Int, value: Int) {
         val payload = byteArrayOf((value and 0xFF).toByte(), ((value ushr 8) and 0xFF).toByte())
-        transact(PtpConstants.OP_SET_DEVICE_PROP_VALUE, listOf(propCode.toLong() and 0xFFFFL), outgoingData = payload)
+        setDevicePropValueRaw(propCode, payload)
+    }
+
+    override suspend fun initiateCapture(storageId: Long, objectFormat: Long) {
+        transactWithBusyRetry(PtpConstants.OP_INITIATE_CAPTURE, listOf(storageId, objectFormat))
     }
 
     override suspend fun getObjectHandles(

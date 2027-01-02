@@ -121,6 +121,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.muratgul.xt5tether.data.CapturedPhoto
 import com.muratgul.xt5tether.data.TetherSettings
+import com.muratgul.xt5tether.service.CameraRemoteCommand
 import com.muratgul.xt5tether.service.TetherSessionStore
 import com.muratgul.xt5tether.service.TetherUiState
 import com.muratgul.xt5tether.ui.theme.AppThemeMode
@@ -964,6 +965,7 @@ private fun ConnectedTetherView(
 
     var showHud by remember { mutableStateOf(true) }
     var showGrid by remember { mutableStateOf(false) }
+    var touchFocusMode by remember { mutableStateOf(false) }
     var frameGuide by remember { mutableStateOf(FrameGuideAspect.NONE) }
     var showHistogram by remember { mutableStateOf(false) }
     var showZebra by remember { mutableStateOf(false) }
@@ -1087,12 +1089,23 @@ private fun ConnectedTetherView(
             )
         } else {
             val lvBmp = state.liveViewBitmap
+            var lvContainerSize by remember { mutableStateOf(IntSize.Zero) }
+            val currentTouchFocusMode by rememberUpdatedState(touchFocusMode)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .onSizeChanged { lvContainerSize = it }
                     .pointerInput(Unit) {
                         detectTapGestures(
-                            onTap = { showHud = !showHud },
+                            onTap = { tapOffset ->
+                                if (currentTouchFocusMode && lvContainerSize.width > 0 && lvContainerSize.height > 0) {
+                                    val nx = (tapOffset.x / lvContainerSize.width.toFloat()).coerceIn(0f, 1f)
+                                    val ny = (tapOffset.y / lvContainerSize.height.toFloat()).coerceIn(0f, 1f)
+                                    TetherSessionStore.sendCameraCommand(CameraRemoteCommand.TouchToFocus(nx, ny))
+                                } else {
+                                    showHud = !showHud
+                                }
+                            },
                             onDoubleTap = {
                                 if (lvZoomScale > 1.05f) {
                                     lvZoomScale = 1f
@@ -1148,6 +1161,13 @@ private fun ConnectedTetherView(
                             )
                         }
                     }
+
+                    AfTargetOverlay(
+                        afX = state.cameraState.afTargetX,
+                        afY = state.cameraState.afTargetY,
+                        afLocked = state.cameraState.afLocked,
+                        touchFocusMode = touchFocusMode
+                    )
 
                     lvAnalysis?.falseColorMask?.let { fc ->
                         Image(
@@ -1331,7 +1351,7 @@ private fun ConnectedTetherView(
                         }
                     }
 
-                    // Landscape Bottom-Center: subtle EXIF badge when viewing a photo
+                    // Landscape Bottom-Center: subtle EXIF badge when viewing a photo, or Remote Control Dock on Live View
                     if (activePhoto != null && !isCompareMode) {
                         PhotoExifBadge(
                             photo = activePhoto,
@@ -1339,7 +1359,23 @@ private fun ConnectedTetherView(
                             hud = hud,
                             modifier = Modifier.align(Alignment.BottomCenter)
                         )
+                    } else if (activePhoto == null) {
+                        CameraRemoteControlDock(
+                            cameraState = state.cameraState,
+                            touchFocusMode = touchFocusMode,
+                            onToggleTouchFocus = { touchFocusMode = !touchFocusMode },
+                            onSendCommand = { TetherSessionStore.sendCameraCommand(it) },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 82.dp)
+                        )
                     }
+
+                    // Landscape Top-Center: Camera Battery / Card / REC Telemetry
+                    CameraTelemetryPill(
+                        cameraState = state.cameraState,
+                        modifier = Modifier.align(Alignment.TopCenter)
+                    )
 
                     // Landscape Bottom-Left: Histogram (live) + Simulator pills
                     Column(
@@ -1428,6 +1464,11 @@ private fun ConnectedTetherView(
                             )
                         }
 
+                        CameraTelemetryPill(
+                            cameraState = state.cameraState,
+                            modifier = Modifier.align(Alignment.Start)
+                        )
+
                         if (activePhoto == null) {
                             MonitorToolsPill(
                                 vertical = false,
@@ -1496,6 +1537,14 @@ private fun ConnectedTetherView(
                                     modifier = Modifier.align(Alignment.Start)
                                 )
                             }
+                        }
+                        if (activePhoto == null) {
+                            CameraRemoteControlDock(
+                                cameraState = state.cameraState,
+                                touchFocusMode = touchFocusMode,
+                                onToggleTouchFocus = { touchFocusMode = !touchFocusMode },
+                                onSendCommand = { TetherSessionStore.sendCameraCommand(it) }
+                            )
                         }
                         if (state.isSimulated) {
                             SimulatedShotPills(hud = hud, onSimulatedShot = onSimulatedShot)
