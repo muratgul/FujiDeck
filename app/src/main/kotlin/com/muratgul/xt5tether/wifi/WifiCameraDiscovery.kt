@@ -39,7 +39,7 @@ object WifiCameraDiscovery {
         candidates.putIfAbsent("192.168.1.1", "Alternatif AP varsayılanı")
 
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val linkProps = if (wifiNet != null && cm != null) cm.getLinkProperties(wifiNet) else null
+        val linkProps = cm?.getLinkProperties(wifiNet)
         linkProps?.routes?.forEach { route ->
             val gw = route.gateway as? Inet4Address ?: return@forEach
             val hostAddr = gw.hostAddress ?: return@forEach
