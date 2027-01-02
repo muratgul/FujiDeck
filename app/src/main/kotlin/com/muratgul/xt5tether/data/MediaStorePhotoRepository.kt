@@ -10,6 +10,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import com.muratgul.xt5tether.ptp.ObjectInfo
 import com.muratgul.xt5tether.ptp.RafEmbeddedJpegExtractor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,6 +54,11 @@ data class CapturedPhoto(
     val primaryUri: Uri? get() = jpegUri ?: rafUri
 }
 
+sealed interface SavePhotoResult {
+    data class Success(val photo: CapturedPhoto) : SavePhotoResult
+    data class Failure(val reason: String, val cause: Throwable? = null) : SavePhotoResult
+}
+
 /**
  * Saves downloaded JPEG and RAF files into MediaStore (Pictures/FujiDeck)
  * using IS_PENDING=1 + fd.sync() so partial transfers never appear in the gallery.
@@ -63,23 +69,49 @@ class MediaStorePhotoRepository(private val context: Context) {
     private val _photos = MutableStateFlow<List<CapturedPhoto>>(emptyList())
     val photos: StateFlow<List<CapturedPhoto>> = _photos.asStateFlow()
 
+    private fun loadStarredSet(): MutableSet<String> {
+        val sp = context.getSharedPreferences(STAR_PREFS, Context.MODE_PRIVATE)
+        return sp.getStringSet(KEY_STARRED_NAMES, emptySet())?.toMutableSet() ?: mutableSetOf()
+    }
+
+    private fun saveStarredSet(starred: Set<String>) {
+        context.getSharedPreferences(STAR_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putStringSet(KEY_STARRED_NAMES, starred.toSet())
+            .apply()
+    }
+
     suspend fun toggleStar(baseName: String) {
         listMutex.withLock {
+            val starred = loadStarredSet()
+            val nowStarred = if (starred.contains(baseName)) {
+                starred.remove(baseName)
+                false
+            } else {
+                starred.add(baseName)
+                true
+            }
+            saveStarredSet(starred)
             _photos.value = _photos.value.map { photo ->
-                if (photo.baseName == baseName) photo.copy(isStarred = !photo.isStarred) else photo
+                if (photo.baseName == baseName) photo.copy(isStarred = nowStarred) else photo
             }
         }
     }
 
-    suspend fun saveAndVerify(info: ObjectInfo, bytes: ByteArray): CapturedPhoto? = withContext(Dispatchers.IO) {
-        if (bytes.isEmpty()) return@withContext null
+    suspend fun saveAndVerify(info: ObjectInfo, bytes: ByteArray): SavePhotoResult = withContext(Dispatchers.IO) {
+        if (bytes.isEmpty()) {
+            return@withContext SavePhotoResult.Failure("Boş fotoğraf verisi alındı (${info.filename})")
+        }
 
         val isRaf = info.isRaf
         val mime = if (isRaf) "image/x-fuji-raf" else "image/jpeg"
         val resolver = context.contentResolver
 
-        val uri = insertMediaStoreEntry(resolver, info.filename, mime, isRaf) ?: return@withContext null
+        val uri = insertMediaStoreEntry(resolver, info.filename, mime, isRaf)
+            ?: return@withContext SavePhotoResult.Failure("MediaStore kaydı oluşturulamadı (depolama izni veya dolu disk olabilir)")
 
+        // Phase A: Atomic disk write, fsync, size verification, and publish (IS_PENDING=0).
+        // Any failure BEFORE publish cleans up the pending entry; CancellationException is always rethrown.
         try {
             resolver.openFileDescriptor(uri, "w")?.use { pfd ->
                 java.io.FileOutputStream(pfd.fileDescriptor).use { fos ->
@@ -89,7 +121,6 @@ class MediaStorePhotoRepository(private val context: Context) {
                 }
             } ?: throw IllegalStateException("Cannot open MediaStore descriptor for $uri")
 
-            // Verify written size via read-back descriptor stat
             val writtenSize = resolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
             if (writtenSize != bytes.size.toLong()) {
                 throw IllegalStateException("Written size mismatch: expected=${bytes.size}, actual=$writtenSize")
@@ -98,53 +129,88 @@ class MediaStorePhotoRepository(private val context: Context) {
             val publish = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
-            resolver.update(uri, publish, null, null)
-
-            val previewBytes = if (isRaf) RafEmbeddedJpegExtractor.extract(bytes) else bytes
-            val bitmap = previewBytes?.let { decodeSampledBitmap(it, maxDim = 2048) }
-            val thumb = previewBytes?.let { decodeSampledBitmap(it, maxDim = 320) }
-            val exif = previewBytes?.let { parseExifSummary(it) } ?: ExifSummary()
-
-            val base = info.baseNameWithoutExt
-            listMutex.withLock {
-                val current = _photos.value.toMutableList()
-                val existingIdx = current.indexOfFirst { it.baseName.equals(base, ignoreCase = true) }
-                val updated = if (existingIdx >= 0) {
-                    val prev = current[existingIdx]
-                    val merged = prev.copy(
-                        jpegUri = if (!isRaf) uri else prev.jpegUri,
-                        rafUri = if (isRaf) uri else prev.rafUri,
-                        previewBitmap = if (!isRaf && bitmap != null) bitmap else (prev.previewBitmap ?: bitmap),
-                        thumbBitmap = if (!isRaf && thumb != null) thumb else (prev.thumbBitmap ?: thumb),
-                        exif = if (!isRaf && exif.formatCompact().isNotEmpty()) exif else prev.exif,
-                        timestampMs = System.currentTimeMillis()
-                    )
-                    current[existingIdx] = merged
-                    merged
-                } else {
-                    val created = CapturedPhoto(
-                        baseName = base,
-                        jpegUri = if (!isRaf) uri else null,
-                        rafUri = if (isRaf) uri else null,
-                        previewBitmap = bitmap,
-                        thumbBitmap = thumb,
-                        exif = exif
-                    )
-                    current.add(0, created)
-                    created
-                }
-                // Keep full 2048px previews only for the latest N photos to avoid OOM on long shoots
-                for (i in MAX_IN_MEMORY_PREVIEWS until current.size) {
-                    if (current[i].previewBitmap != null) {
-                        current[i] = current[i].copy(previewBitmap = null)
-                    }
-                }
-                _photos.value = current
-                updated
+            val updatedRows = resolver.update(uri, publish, null, null)
+            if (updatedRows <= 0) {
+                throw IllegalStateException("MediaStore publish (IS_PENDING=0) failed for $uri")
             }
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             runCatching { resolver.delete(uri, null, null) }
+            if (t is CancellationException) throw t
+            return@withContext SavePhotoResult.Failure(formatSaveError(t), t)
+        }
+
+        // Phase B: Photo is already safely published on disk. NEVER delete it if preview/EXIF decoding fails.
+        val previewBytes = safeDecodeStep { if (isRaf) RafEmbeddedJpegExtractor.extract(bytes) else bytes }
+        val bitmap = previewBytes?.let { safeDecodeStep { decodeSampledBitmap(it, maxDim = 2048) } }
+        val thumb = previewBytes?.let { safeDecodeStep { decodeSampledBitmap(it, maxDim = 320) } }
+        val exif = previewBytes?.let { safeDecodeStep { parseExifSummary(it) } } ?: ExifSummary()
+
+        val base = info.baseNameWithoutExt
+        val savedPhoto = listMutex.withLock {
+            val starred = loadStarredSet()
+            val current = _photos.value.toMutableList()
+            val existingIdx = current.indexOfFirst { it.baseName.equals(base, ignoreCase = true) }
+            val updated = if (existingIdx >= 0) {
+                val prev = current[existingIdx]
+                val merged = prev.copy(
+                    jpegUri = if (!isRaf) uri else prev.jpegUri,
+                    rafUri = if (isRaf) uri else prev.rafUri,
+                    previewBitmap = if (!isRaf && bitmap != null) bitmap else (prev.previewBitmap ?: bitmap),
+                    thumbBitmap = if (!isRaf && thumb != null) thumb else (prev.thumbBitmap ?: thumb),
+                    exif = if (!isRaf && exif.formatCompact().isNotEmpty()) exif else prev.exif,
+                    isStarred = prev.isStarred || starred.contains(base),
+                    timestampMs = System.currentTimeMillis()
+                )
+                current[existingIdx] = merged
+                merged
+            } else {
+                val created = CapturedPhoto(
+                    baseName = base,
+                    jpegUri = if (!isRaf) uri else null,
+                    rafUri = if (isRaf) uri else null,
+                    previewBitmap = bitmap,
+                    thumbBitmap = thumb,
+                    exif = exif,
+                    isStarred = starred.contains(base)
+                )
+                current.add(0, created)
+                created
+            }
+            // Keep full 2048px previews only for the latest N photos to avoid OOM on long shoots
+            for (i in MAX_IN_MEMORY_PREVIEWS until current.size) {
+                if (current[i].previewBitmap != null) {
+                    current[i] = current[i].copy(previewBitmap = null)
+                }
+            }
+            _photos.value = current
+            updated
+        }
+        SavePhotoResult.Success(savedPhoto)
+    }
+
+    private inline fun <T> safeDecodeStep(block: () -> T): T? {
+        return try {
+            block()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
             null
+        }
+    }
+
+    private fun formatSaveError(t: Throwable): String {
+        val msg = t.message.orEmpty()
+        return when {
+            msg.contains("ENOSPC", ignoreCase = true) ||
+                msg.contains("No space left", ignoreCase = true) ||
+                msg.contains("disk full", ignoreCase = true) ->
+                "Depolama alanı dolu! Fotoğraf kaydedilemedi."
+            msg.contains("Written size mismatch", ignoreCase = true) ->
+                "Dosya boyut doğrulaması başarısız (eksik yazım)."
+            t is OutOfMemoryError ->
+                "Bellek yetersizliği nedeniyle kayıt tamamlanamadı."
+            else ->
+                "Depolama hatası: ${msg.ifBlank { t::class.simpleName ?: "bilinmeyen hata" }}"
         }
     }
 
@@ -269,6 +335,8 @@ class MediaStorePhotoRepository(private val context: Context) {
     }
 
     companion object {
-        private const val MAX_IN_MEMORY_PREVIEWS = 12
+        private const val MAX_IN_MEMORY_PREVIEWS = 8
+        private const val STAR_PREFS = "xt5_photo_stars"
+        private const val KEY_STARRED_NAMES = "starred_base_names"
     }
 }

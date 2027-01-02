@@ -21,6 +21,7 @@ import androidx.core.app.ServiceCompat
 import com.muratgul.xt5tether.MainActivity
 import com.muratgul.xt5tether.data.CapturedPhoto
 import com.muratgul.xt5tether.data.MediaStorePhotoRepository
+import com.muratgul.xt5tether.data.SavePhotoResult
 import com.muratgul.xt5tether.discovery.DiscoveryLogger
 import com.muratgul.xt5tether.ptp.FujiDiscoveryResult
 import com.muratgul.xt5tether.ptp.FujiSession
@@ -36,14 +37,18 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.IOException
 import java.time.Instant
@@ -85,16 +90,26 @@ object TetherSessionStore {
         _state.value = newState
     }
 
+    internal inline fun updateConnected(crossinline transform: (TetherUiState.Connected) -> TetherUiState.Connected) {
+        _state.update { cur -> if (cur is TetherUiState.Connected) transform(cur) else cur }
+    }
+
+    @Synchronized
+    internal fun getOrCreatePhotoRepo(appContext: Context): MediaStorePhotoRepository {
+        return photoRepoRef ?: MediaStorePhotoRepository(appContext.applicationContext).also {
+            photoRepoRef = it
+        }
+    }
+
     suspend fun togglePhotoStar(baseName: String) {
         val repo = photoRepoRef ?: return
         repo.toggleStar(baseName)
-        val cur = _state.value
-        if (cur is TetherUiState.Connected) {
-            val updatedList = repo.photos.value
+        val updatedList = repo.photos.value
+        updateConnected { cur ->
             val updatedLatest = cur.latestShot?.let { latest ->
                 updatedList.firstOrNull { it.baseName == latest.baseName } ?: latest
             }
-            _state.value = cur.copy(photos = updatedList, latestShot = updatedLatest)
+            cur.copy(photos = updatedList, latestShot = updatedLatest)
         }
     }
 
@@ -104,10 +119,7 @@ object TetherSessionStore {
 
     fun setLiveViewEnabled(enabled: Boolean) {
         liveViewRequested.value = enabled
-        val cur = _state.value
-        if (cur is TetherUiState.Connected) {
-            _state.value = cur.copy(liveViewEnabled = enabled)
-        }
+        updateConnected { cur -> cur.copy(liveViewEnabled = enabled) }
     }
 
     fun triggerSimulatedShot(mode: SimCaptureMode) {
@@ -117,8 +129,13 @@ object TetherSessionStore {
 
 class TetherForegroundService : Service() {
 
+    private enum class SessionMode { NONE, USB, SIMULATED, WIFI }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var activeJob: Job? = null
+    @Volatile
+    private var activeSessionMode: SessionMode = SessionMode.NONE
+    @Volatile
     private var activeTransport: PtpTransport? = null
     private var activeEngine: FujiTetherEngine? = null
     private lateinit var photoRepo: MediaStorePhotoRepository
@@ -126,10 +143,9 @@ class TetherForegroundService : Service() {
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == UsbManager.ACTION_USB_DEVICE_DETACHED) {
+                if (activeSessionMode != SessionMode.USB) return
                 val usbManager = getSystemService(USB_SERVICE) as UsbManager
-                if (UsbDeviceFinder.findFujifilmDevice(usbManager) == null &&
-                    TetherSessionStore.simulatedTransportRef == null
-                ) {
+                if (UsbDeviceFinder.findFujifilmDevice(usbManager) == null) {
                     stopSessionAndService(
                         usbManager = usbManager,
                         scanMessage = "Kamera bağlantısı kesildi. Makine kapatılmış veya USB kablosu çıkarılmış olabilir."
@@ -141,8 +157,7 @@ class TetherForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        photoRepo = MediaStorePhotoRepository(applicationContext)
-        TetherSessionStore.photoRepoRef = photoRepo
+        photoRepo = TetherSessionStore.getOrCreatePhotoRepo(applicationContext)
         createNotificationChannel()
         val filter = IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -154,7 +169,11 @@ class TetherForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_STOP -> {
                 val usbManager = getSystemService(USB_SERVICE) as UsbManager
                 stopSessionAndService(usbManager = usbManager, scanMessage = null)
@@ -174,8 +193,11 @@ class TetherForegroundService : Service() {
                 startForegroundWithStatus("Sahte X-T5 (Emülatör) bağlanıyor...", isSimulated = true)
                 startSimulatedSession()
             }
+            else -> {
+                stopSelf()
+            }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun startRealSession(explicitDevice: UsbDevice?) {
@@ -204,6 +226,7 @@ class TetherForegroundService : Service() {
             }
 
             val label = device.productName ?: device.deviceName
+            activeSessionMode = SessionMode.USB
             TetherSessionStore.update(TetherUiState.Connecting(label))
 
             try {
@@ -246,6 +269,7 @@ class TetherForegroundService : Service() {
         activeJob = scope.launch {
             previousJob?.cancelAndJoin()
             closeActiveConnection()
+            activeSessionMode = SessionMode.SIMULATED
             TetherSessionStore.update(TetherUiState.Connecting("X-T5 (Sahte Emülatör)"))
             try {
                 val transport = SimulatedFujiTransport()
@@ -321,23 +345,25 @@ class TetherForegroundService : Service() {
         val engine = FujiTetherEngine(
             ptp = ptpSession,
             onSavePhoto = { _, info, bytes ->
-                val saved = photoRepo.saveAndVerify(info, bytes)
-                if (saved != null) {
-                    shotCounter++
-                    val cur = TetherSessionStore.state.value
-                    if (cur is TetherUiState.Connected) {
-                        TetherSessionStore.update(
+                when (val result = photoRepo.saveAndVerify(info, bytes)) {
+                    is SavePhotoResult.Success -> {
+                        shotCounter++
+                        TetherSessionStore.updateConnected { cur ->
                             cur.copy(
                                 photos = photoRepo.photos.value,
-                                latestShot = saved,
+                                latestShot = result.photo,
                                 latestShotEventId = shotCounter,
                                 statusNote = "Kaydedildi: ${info.filename}"
                             )
-                        )
+                        }
+                        true
                     }
-                    true
-                } else {
-                    false
+                    is SavePhotoResult.Failure -> {
+                        TetherSessionStore.updateConnected { cur ->
+                            cur.copy(statusNote = "KAYIT HATASI (${info.filename}): ${result.reason}")
+                        }
+                        false
+                    }
                 }
             },
             onLiveViewFrame = { jpegBytes, latencyMs ->
@@ -351,22 +377,18 @@ class TetherForegroundService : Service() {
                         frameCount = 0
                         fpsWindowStart = now
                     }
-                    val cur = TetherSessionStore.state.value
-                    if (cur is TetherUiState.Connected) {
-                        TetherSessionStore.update(
-                            cur.copy(
-                                liveViewBitmap = bmp,
-                                liveViewFps = currentFps,
-                                liveViewLatencyMs = latencyMs
-                            )
+                    TetherSessionStore.updateConnected { cur ->
+                        cur.copy(
+                            liveViewBitmap = bmp,
+                            liveViewFps = currentFps,
+                            liveViewLatencyMs = latencyMs
                         )
                     }
                 }
             },
             onStatusLog = { msg ->
-                val cur = TetherSessionStore.state.value
-                if (cur is TetherUiState.Connected) {
-                    TetherSessionStore.update(cur.copy(statusNote = msg))
+                TetherSessionStore.updateConnected { cur ->
+                    cur.copy(statusNote = msg)
                 }
             }
         )
@@ -377,23 +399,33 @@ class TetherForegroundService : Service() {
                 engine.step(liveViewEnabled = TetherSessionStore.liveViewRequested.value)
             }
         } finally {
-            runCatching { engine.stopLiveView() }
-            runCatching { fuji.close() }
+            withContext(NonCancellable) {
+                withTimeoutOrNull(1500L) { runCatching { engine.stopLiveView() } }
+                withTimeoutOrNull(1000L) { runCatching { fuji.close() } }
+                closeActiveConnection()
+            }
         }
     }
 
     private fun stopSessionAndService(usbManager: UsbManager, scanMessage: String?) {
-        activeJob?.cancel()
+        val jobToStop = activeJob
         activeJob = null
-        closeActiveConnection()
-        TetherSessionStore.update(
-            TetherUiState.Disconnected(
-                attachedUsbSummary = UsbDeviceFinder.describeAttachedDevices(usbManager),
-                scanMessage = scanMessage
+        scope.launch {
+            if (jobToStop != null) {
+                withTimeoutOrNull(2500L) { jobToStop.cancelAndJoin() }
+            }
+            closeActiveConnection()
+            TetherSessionStore.update(
+                TetherUiState.Disconnected(
+                    attachedUsbSummary = UsbDeviceFinder.describeAttachedDevices(usbManager),
+                    scanMessage = scanMessage
+                )
             )
-        )
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+            withContext(Dispatchers.Main) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
     }
 
     private fun formatUserFriendlyError(e: Throwable): String {
@@ -428,6 +460,7 @@ class TetherForegroundService : Service() {
     }
 
     private fun closeActiveConnection() {
+        activeSessionMode = SessionMode.NONE
         activeEngine = null
         TetherSessionStore.simulatedTransportRef = null
         runCatching { activeTransport?.close() }
